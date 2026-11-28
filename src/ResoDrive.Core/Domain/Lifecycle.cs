@@ -18,6 +18,7 @@ public sealed record MountSnapshot
     public long? UploadsInProgress { get; init; }
     public bool UploadStatusStale { get; init; }
     public bool UploadStatusChecking { get; init; }
+    public bool CacheMetadataInvalid { get; init; }
     public long? UploadsDirty { get; init; }
     public long? UploadErrors { get; init; }
     public long? UploadBytesRemaining { get; init; }

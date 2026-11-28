@@ -39,6 +39,7 @@ internal static class UploadPresentation
     internal static string Activity(HostMountStatus? status)
     {
         if (status is null) return string.Empty;
+        if (status.CacheMetadataInvalid) return "Cache metadata needs attention";
         var recent = HasRecentProgress(status, DateTimeOffset.UtcNow);
         if (status.UploadStatusChecking && !recent) return HasPending(status) ? "Waiting for upload status" : string.Empty;
         if (status.UploadStatusStale && !recent) return "Upload status unavailable";

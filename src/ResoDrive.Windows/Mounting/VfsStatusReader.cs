@@ -6,6 +6,8 @@ using System.Text.Json;
 
 namespace ResoDrive.Windows;
 
+internal sealed record VfsStatusObservation(VfsTransferStatus? Status, CacheMetadataException? MetadataError = null);
+
 internal static class VfsStatusReader
 {
     // Never send control credentials through a proxy or follow a redirect.
@@ -15,6 +17,10 @@ internal static class VfsStatusReader
     }) { Timeout = TimeSpan.FromSeconds(3) };
 
     internal static async Task<VfsTransferStatus?> ReadAsync(string address, string user, string password,
+        string managedCacheRoot, CancellationToken cancellationToken)
+        => (await ObserveAsync(address, user, password, managedCacheRoot, cancellationToken).ConfigureAwait(false)).Status;
+
+    internal static async Task<VfsStatusObservation> ObserveAsync(string address, string user, string password,
         string managedCacheRoot, CancellationToken cancellationToken)
     {
         var uri = ControlEndpoint(address);
@@ -27,16 +33,17 @@ internal static class VfsStatusReader
             var coreTask = ReadJsonAsync(uri, "core/stats", user, password, timeout.Token);
             await Task.WhenAll(statisticsTask, queueTask, coreTask).ConfigureAwait(false);
             if (statisticsTask.Result is not { } statistics || queueTask.Result is not { } queue || coreTask.Result is not { } core)
-                return null;
+                return new(null);
             var dirty = await Task.Run(() => DirtyCacheReader.ReadFromStatistics(statistics, managedCacheRoot, timeout.Token), timeout.Token)
                 .ConfigureAwait(false);
-            return VfsTransferStatus.ParseComplete(statistics, queue, core, dirty);
+            return new(VfsTransferStatus.ParseComplete(statistics, queue, core, dirty));
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { return null; }
+        catch (CacheMetadataException exception) { return new(null, exception); }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { return new(null); }
         catch (Exception exception) when (exception is HttpRequestException or IOException or JsonException or InvalidOperationException or
             UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
-            return null;
+            return new(null);
         }
     }
 

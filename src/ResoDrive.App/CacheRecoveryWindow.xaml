@@ -1,0 +1,32 @@
+<Window x:Class="ResoDrive.App.CacheRecoveryWindow"
+  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+  Title="Recover cache" Width="540" MaxHeight="560" SizeToContent="Height"
+  ResizeMode="NoResize" ShowInTaskbar="False" WindowStartupLocation="CenterOwner"
+  Background="{StaticResource WindowBrush}" Foreground="{StaticResource TextBrush}">
+  <Grid Background="{StaticResource WindowBrush}">
+    <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <ScrollViewer Margin="24,20,24,24" VerticalScrollBarVisibility="Auto" MaxHeight="380">
+      <StackPanel>
+        <TextBlock x:Name="HeadingText" Text="Cache metadata needs attention" FontSize="22" FontWeight="SemiBold" TextWrapping="Wrap"/>
+        <TextBlock Text="ResoDrive could not read part of this drive’s cache. It cannot confirm whether every file has uploaded."
+          TextWrapping="Wrap" Foreground="{StaticResource MutedBrush}" Margin="0,12,0,0"/>
+        <TextBlock Text="Back up and recheck saves the cached file and metadata, then compares the file with a separate server copy. If they match, rclone is asked to refresh the entry. Files that differ are kept for manual recovery."
+          TextWrapping="Wrap" Foreground="{StaticResource MutedBrush}" Margin="0,12,0,0"/>
+        <TextBlock Text="Close applications using this drive before starting. Backups are kept in your user folder, outside ResoDrive’s managed cache."
+          TextWrapping="Wrap" Foreground="{StaticResource MutedBrush}" Margin="0,12,0,0"/>
+        <TextBlock x:Name="ProgressText" TextWrapping="Wrap" Margin="0,16,0,0" Visibility="Collapsed"
+          AutomationProperties.LiveSetting="Polite"/>
+        <TextBlock x:Name="BackupPathText" TextWrapping="Wrap" Foreground="{StaticResource MutedBrush}" Margin="0,10,0,0" Visibility="Collapsed"/>
+      </StackPanel>
+    </ScrollViewer>
+    <Border Grid.Row="1" Background="{StaticResource NavBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,1,0,0" Padding="24,12">
+      <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <Button x:Name="BackupButton" Content="Open backup" Style="{StaticResource ButtonStyle}" HorizontalAlignment="Left" Visibility="Collapsed" Click="OpenBackup_Click"/>
+        <Button x:Name="CloseButton" Grid.Column="1" Content="Cancel" Style="{StaticResource ButtonStyle}" Margin="12,0,8,0" Click="Close_Click"/>
+        <Button x:Name="RecoverButton" Grid.Column="2" Content="Back up and recheck" Style="{StaticResource AccentButton}" Click="Recover_Click" IsDefault="True"/>
+      </Grid>
+    </Border>
+  </Grid>
+</Window>

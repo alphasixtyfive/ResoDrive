@@ -965,6 +965,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
         public SemaphoreSlim CleanupGate { get; } = new(1, 1);
         public SemaphoreSlim TransferGate { get; } = new(1, 1);
         public VfsTransferStatus? LastTransfers { get; set; }
+        public bool CacheMetadataInvalid { get; set; }
         public long CacheGeneration;
         public object StatusGate { get; } = new();
         public MountReadinessProbe? ReadinessProbe { get; set; }

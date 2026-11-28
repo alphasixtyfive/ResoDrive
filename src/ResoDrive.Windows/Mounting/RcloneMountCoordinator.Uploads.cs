@@ -91,7 +91,7 @@ public sealed partial class RcloneMountCoordinator
         {
             if (!session.Stopping && !ProcessTermination.HasExitedOrUnavailable(session.Process))
                 PublishTransfers(session, Snapshot(session.Definition, MountLifecycle.Degraded, "Drive status unavailable · Checking again automatically"),
-                    new(null, session.LastTransfers) { Generation = Volatile.Read(ref session.CacheGeneration) });
+                    new(null, session.LastTransfers) { Generation = Volatile.Read(ref session.CacheGeneration), CacheMetadataInvalid = session.CacheMetadataInvalid });
         }
         finally { gate.Release(); }
     }
@@ -103,9 +103,12 @@ public sealed partial class RcloneMountCoordinator
         {
             var generation = Volatile.Read(ref session.CacheGeneration);
             var previousTransfers = session.LastTransfers;
-            var current = session.Control is { } control && !ProcessTermination.HasExitedOrUnavailable(session.Process)
-                ? await VfsStatusReader.ReadAsync(control.Address, control.User, control.Password, _paths.Cache, cancellationToken).ConfigureAwait(false)
-                : null;
+            var observation = session.Control is { } control && !ProcessTermination.HasExitedOrUnavailable(session.Process)
+                ? await VfsStatusReader.ObserveAsync(control.Address, control.User, control.Password, _paths.Cache, cancellationToken).ConfigureAwait(false)
+                : new VfsStatusObservation(null);
+            var current = observation.Status;
+            if (observation.MetadataError is not null) session.CacheMetadataInvalid = true;
+            else if (current is not null) session.CacheMetadataInvalid = false;
             if (current is not null)
             {
                 if (_recovery.Find(session.Definition.Id) is { MetadataPath: not null } previous &&
@@ -123,7 +126,8 @@ public sealed partial class RcloneMountCoordinator
                 }
                 session.LastTransfers = current;
             }
-            return new(current, current is null ? session.LastTransfers : previousTransfers) { Generation = generation };
+            return new(current, current is null ? session.LastTransfers : previousTransfers)
+            { Generation = generation, CacheMetadataInvalid = session.CacheMetadataInvalid };
         }
         finally { session.TransferGate.Release(); }
     }

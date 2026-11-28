@@ -8,9 +8,10 @@ namespace ResoDrive.Windows.Tests;
 public sealed class VfsControlIntegrationTests
 {
     [RcloneTheory]
-    [InlineData("off")]
-    [InlineData("full")]
-    public async Task RealEngineReportsIdleAndAcceptsAuthenticatedQuit(string cacheMode)
+    [InlineData("off", false)]
+    [InlineData("full", false)]
+    [InlineData("full", true)]
+    public async Task RealEngineReportsIdleAndAcceptsAuthenticatedQuit(string cacheMode, bool recoverMetadata)
     {
         var root = Path.Combine(Path.GetTempPath(), "resodrive-vfs-interop", Guid.NewGuid().ToString("N"));
         var data = Path.Combine(root, "data");
@@ -44,12 +45,14 @@ public sealed class VfsControlIntegrationTests
             started = process.Start();
             Assert.True(started);
             var address = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var webDavAddress = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
             output = process.StandardOutput.ReadToEndAsync();
             error = ProcessRunner.ReadBoundedLinesAsync(process.StandardError, line =>
             {
-                if (!line.Contains("Serving remote control on", StringComparison.Ordinal)) return;
                 var match = Regex.Match(line, @"http://(127\.0\.0\.1:\d+)/");
-                if (match.Success) address.TrySetResult(match.Groups[1].Value);
+                if (!match.Success) return;
+                if (line.Contains("Serving remote control on", StringComparison.Ordinal)) address.TrySetResult(match.Groups[1].Value);
+                if (line.Contains("WebDav Server started", StringComparison.OrdinalIgnoreCase)) webDavAddress.TrySetResult(match.Groups[1].Value);
             }, CancellationToken.None);
             var endpoint = await address.Task.WaitAsync(TimeSpan.FromSeconds(15));
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -62,6 +65,39 @@ public sealed class VfsControlIntegrationTests
 
             Assert.False(status.NeedsAttention);
             Assert.Equal(cacheMode != "off", status.UsesDiskCache);
+            if (recoverMetadata)
+            {
+                using var handler = new System.Net.Http.SocketsHttpHandler { UseProxy = false };
+                using var client = new System.Net.Http.HttpClient(handler);
+                var webDav = await webDavAddress.Task.WaitAsync(deadline.Token);
+                var fileUri = new Uri($"http://{webDav}/sentinel.txt");
+                Assert.Equal("disposable local data", await client.GetStringAsync(fileUri, deadline.Token));
+                var metadata = Path.Combine(status.MetadataPath!, "sentinel.txt");
+                var cached = Path.Combine(cache, "vfs", Path.GetRelativePath(Path.Combine(cache, "vfsMeta"), metadata));
+                // Wait for the initial HTTP read's deferred cache handle to close
+                // before creating a stable corrupt-entry fixture.
+                while (true)
+                {
+                    try { using var stable = new FileStream(cached, FileMode.Open, FileAccess.Read, FileShare.Read); break; }
+                    catch (IOException exception) when ((exception.HResult & 0xFFFF) is 32 or 33)
+                    { await Task.Delay(50, deadline.Token); }
+                }
+                await File.AppendAllTextAsync(metadata, ",\n\"Dirty\":false\n}", deadline.Token);
+                var observation = await VfsStatusReader.ObserveAsync(endpoint, "fixture", password, cache, deadline.Token);
+                Assert.Null(observation.Status);
+                Assert.NotNull(observation.MetadataError);
+                var result = await CacheEntryRecovery.RecoverAsync(observation.MetadataError, cache, data, Path.Combine(root, "recovery"),
+                    (relative, destination, _) => { File.Copy(Path.Combine(data, relative), destination); return Task.CompletedTask; },
+                    () => !process.HasExited,
+                    async (_, token) => Assert.Equal("disposable local data", await client.GetStringAsync(fileUri, token)),
+                    null, deadline.Token);
+                Assert.True(result.Recovered, result.Failure?.ToString() ?? result.Message);
+                var repaired = await VfsStatusReader.ObserveAsync(endpoint, "fixture", password, cache, deadline.Token);
+                Assert.Null(repaired.MetadataError);
+                Assert.NotNull(repaired.Status);
+                Assert.False(repaired.Status.NeedsAttention);
+                Assert.Contains("\"Dirty\":false", await File.ReadAllTextAsync(Path.Combine(result.BackupDirectory!, "metadata.original.bin")), StringComparison.Ordinal);
+            }
             Assert.False(await VfsStatusReader.RequestQuitAsync(endpoint, "fixture", "wrong-password", deadline.Token));
             Assert.False(process.HasExited);
             Assert.True(await VfsStatusReader.RequestQuitAsync(endpoint, "fixture", password, deadline.Token));

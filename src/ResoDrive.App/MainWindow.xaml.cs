@@ -511,6 +511,14 @@ public partial class MainWindow : WpfWindow
             string.IsNullOrWhiteSpace(row.ErrorDetail))
             return;
 
+        if (row.UploadStatus?.CacheMetadataInvalid == true)
+        {
+            if (!CanInteractWithHost) return;
+            var service = new CacheMetadataRecoveryService(_paths, _accountData);
+            new CacheRecoveryWindow(row.Name, (progress, token) => service.RecoverAsync(row.Id, progress, token))
+            { Owner = this }.ShowDialog();
+            return;
+        }
         ShowError($"{row.Name} could not be mounted", row.ErrorDetail);
     }
 

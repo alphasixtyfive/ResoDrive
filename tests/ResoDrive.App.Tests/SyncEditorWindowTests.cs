@@ -37,6 +37,7 @@ public sealed class SyncEditorWindowTests
                 VerifySyncInputBoundary(paths, external);
                 VerifyUnsupportedSyncModes(paths, external);
                 TransfersWindowTests.VerifyWithApplicationResources();
+                CacheRecoveryWindowTests.VerifyWithApplicationResources();
                 MountEditorWindowTests.VerifyWithApplicationResources();
                 LogWindowTests.VerifyWithApplicationResources();
                 SetupWindowTests.VerifyWithApplicationResources();
