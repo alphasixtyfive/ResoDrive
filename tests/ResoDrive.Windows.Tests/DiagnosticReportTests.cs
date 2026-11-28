@@ -25,7 +25,7 @@ public sealed class DiagnosticReportTests
                 UploadsDirty = 1, UploadErrors = 2, UploadStatusChecking = true,
                 UploadObservedAt = DateTimeOffset.UtcNow.AddSeconds(-30), UploadBytesRemaining = 4096,
                 UploadSpeedBytesPerSecond = 1024.5, UploadEtaSeconds = 4,
-                UploadDetailsTruncated = true, UploadRecoveryRequired = false
+                UploadDetailsTruncated = true, UploadRecoveryRequired = false, CacheMetadataInvalid = true
             }],
             SyncJobs: [new(mountId, syncId, "Failed", "PRIVATE_SYNC", DateTimeOffset.UtcNow.AddMinutes(-5),
                 BytesTransferred: 8192, TotalBytes: 16384, ProgressPercent: 50, Errors: 1)],
@@ -49,6 +49,7 @@ public sealed class DiagnosticReportTests
         Assert.Contains("Host status truncated: mounts=True, sync=False", report, StringComparison.Ordinal);
         Assert.Contains("State: WaitingForConnection", report, StringComparison.Ordinal);
         Assert.Contains("queued=3, active=0, open=1, errors=2", report, StringComparison.Ordinal);
+        Assert.Contains("Cache metadata invalid: True", report, StringComparison.Ordinal);
         Assert.Contains("checking=True, stale=True, recoveryRequired=False, ageSeconds=", report, StringComparison.Ordinal);
         Assert.Contains("remainingBytes=4096, bytesPerSecond=1024.5, etaSeconds=4", report, StringComparison.Ordinal);
         Assert.Contains("Sync 1: state=Failed", report, StringComparison.Ordinal);

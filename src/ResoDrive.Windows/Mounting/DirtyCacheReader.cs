@@ -3,6 +3,13 @@ using ResoDrive.Core.Domain;
 
 namespace ResoDrive.Windows;
 
+internal sealed class CacheMetadataException(string metadataRoot, string metadataFile, JsonException innerException)
+    : JsonException("Cache metadata could not be read. Back up the cached file before attempting recovery.", innerException)
+{
+    internal string MetadataRoot { get; } = metadataRoot;
+    internal string MetadataFile { get; } = metadataFile;
+}
+
 internal sealed record DirtyCacheStatus(string? MetadataPath, IReadOnlyList<MountUploadFile> Files)
 {
     internal static DirtyCacheStatus Empty { get; } = new(null, []);
@@ -74,19 +81,26 @@ internal static class DirtyCacheReader
                 }
                 if (count == buffer.Length)
                     throw new IOException("Cache metadata changed during inspection.");
-                using var document = JsonDocument.Parse(buffer.AsMemory(0, count));
-                if (document.RootElement.ValueKind != JsonValueKind.Object ||
-                    !document.RootElement.TryGetProperty("Dirty", out var dirty) || dirty.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
-                    throw new JsonException("Incomplete cache metadata.");
-                if (!dirty.GetBoolean())
-                    continue;
-                var relative = Path.GetRelativePath(root, entry).Replace('\\', '/');
-                relative = VfsTransferStatus.ValidateRelativeName(relative);
-                files.Add(new MountUploadFile
+                try
                 {
-                    RelativePath = relative, State = MountUploadState.WaitingForClose,
-                    TotalBytes = VfsTransferStatus.Count(document.RootElement, "Size")
-                });
+                    using var document = JsonDocument.Parse(buffer.AsMemory(0, count));
+                    if (document.RootElement.ValueKind != JsonValueKind.Object ||
+                        !document.RootElement.TryGetProperty("Dirty", out var dirty) || dirty.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                        throw new JsonException("Incomplete cache metadata.");
+                    if (!dirty.GetBoolean())
+                        continue;
+                    var relative = Path.GetRelativePath(root, entry).Replace('\\', '/');
+                    relative = VfsTransferStatus.ValidateRelativeName(relative);
+                    files.Add(new MountUploadFile
+                    {
+                        RelativePath = relative, State = MountUploadState.WaitingForClose,
+                        TotalBytes = VfsTransferStatus.Count(document.RootElement, "Size")
+                    });
+                }
+                catch (JsonException exception)
+                {
+                    throw new CacheMetadataException(root, entry, exception);
+                }
             }
         }
         return new(root, files);

@@ -38,6 +38,7 @@ public sealed class MountRow : NotifyBase
     {
         get
         {
+            if (UploadStatus?.CacheMetadataInvalid == true) return "Cache metadata needs attention";
             if (UploadStatus?.UploadRecoveryRequired == true) return "Cache recovery required";
             if (IsWaitingForConnection) return UploadPresentation.Errors(UploadStatus) > 0
                 ? JoinStatus("Waiting for connection", UploadAttentionText) : "Waiting for connection";
@@ -50,7 +51,7 @@ public sealed class MountRow : NotifyBase
         }
     }
     public bool HasPendingUploads => UploadPresentation.HasPending(UploadStatus);
-    public bool UploadNeedsAttention => HasPendingUploads || IsTransient ||
+    public bool UploadNeedsAttention => UploadStatus?.CacheMetadataInvalid == true || HasPendingUploads || IsTransient ||
         (ShouldStop && (UploadStatus is null || UploadStatus.UploadStatusStale));
     public string ConnectionTypeDisplay => Settings.ConnectionType?.Trim().ToLowerInvariant() switch
     {
@@ -88,7 +89,7 @@ public sealed class MountRow : NotifyBase
         ? $"{StatusLine}\n{StatusText}" : StatusLine;
     public string ErrorDetail => _errorDetail;
     public System.Windows.Visibility ErrorVisibility =>
-        _lifecycle == MountLifecycle.Failed && _errorDetail.Length > 0
+        (_lifecycle == MountLifecycle.Failed || UploadStatus?.CacheMetadataInvalid == true) && _errorDetail.Length > 0
             ? System.Windows.Visibility.Visible
             : System.Windows.Visibility.Collapsed;
     public System.Windows.Visibility StatusVisibility =>
@@ -173,7 +174,9 @@ public sealed class MountRow : NotifyBase
                     : recognized
                         ? nextLifecycle == MountLifecycle.Failed ? "Mount failed" : detail
                         : "Unknown mount state";
-        var nextErrorDetail = nextLifecycle == MountLifecycle.Failed ? detail : string.Empty;
+        var nextErrorDetail = status?.CacheMetadataInvalid == true
+            ? "ResoDrive could not read part of this drive's cache. Back up and recheck compares the cached file with the server before asking rclone to refresh it. Files that differ are preserved for manual recovery."
+            : nextLifecycle == MountLifecycle.Failed ? detail : string.Empty;
         if (!uploadChanged && hadStatus == _hasStatus && hostWasUnavailable == _hostUnavailable &&
             previousLifecycle == nextLifecycle && _status == nextStatus &&
             _errorDetail == nextErrorDetail)
@@ -202,6 +205,7 @@ public sealed class MountRow : NotifyBase
             Nullable.Equals(previous.UploadEtaSeconds, current.UploadEtaSeconds) &&
             previous.UploadStatusStale == current.UploadStatusStale &&
             previous.UploadStatusChecking == current.UploadStatusChecking &&
+            previous.CacheMetadataInvalid == current.CacheMetadataInvalid &&
             previous.UploadRecoveryRequired == current.UploadRecoveryRequired &&
             previous.UploadDetailsTruncated == current.UploadDetailsTruncated &&
             (ReferenceEquals(previous.Uploads, current.Uploads) ||

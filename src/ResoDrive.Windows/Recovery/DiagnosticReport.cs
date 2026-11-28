@@ -123,6 +123,8 @@ public static partial class DiagnosticReport
     private static void AppendUploads(StringBuilder report, HostMountStatus? state, DateTimeOffset now)
     {
         report.AppendLine(CultureInfo.InvariantCulture,
+            $"Cache metadata invalid: {KnownBoolean(state is not null, state?.CacheMetadataInvalid == true)}");
+        report.AppendLine(CultureInfo.InvariantCulture,
             $"Uploads: queued={Number(state?.UploadsQueued)}, active={Number(state?.UploadsInProgress)}, open={Number(state?.UploadsDirty)}, errors={Number(state?.UploadErrors)}");
         report.AppendLine(CultureInfo.InvariantCulture,
             $"Upload observation: checking={KnownBoolean(state is not null, state?.UploadStatusChecking == true)}, stale={KnownBoolean(state is not null, state?.UploadStatusStale == true)}, recoveryRequired={KnownBoolean(state is not null, state?.UploadRecoveryRequired == true)}, ageSeconds={Age(state?.UploadObservedAt, now)}");

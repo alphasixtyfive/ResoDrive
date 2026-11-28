@@ -33,6 +33,7 @@ public sealed record HostMountStatus(
     public DateTimeOffset? UploadObservedAt { get; init; }
     public bool UploadRecoveryRequired { get; init; }
     public bool UploadStatusChecking { get; init; }
+    public bool CacheMetadataInvalid { get; init; }
 }
 
 public sealed record HostSyncStatus(
@@ -112,7 +113,8 @@ public static class HostProtocol
         UploadDetailsTruncated = snapshot.UploadDetailsTruncated,
         UploadObservedAt = snapshot.UploadObservedAt,
         UploadRecoveryRequired = snapshot.UploadRecoveryRequired,
-        UploadStatusChecking = snapshot.UploadStatusChecking
+        UploadStatusChecking = snapshot.UploadStatusChecking,
+        CacheMetadataInvalid = snapshot.CacheMetadataInvalid
     };
 
     public static IReadOnlyList<HostMountStatus> BoundUploadDetails(IEnumerable<HostMountStatus> statuses)
