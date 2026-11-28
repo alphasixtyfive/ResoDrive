@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.54] - 2026-11-28
+
+- Explain when damaged cache metadata prevents upload checks, with a recovery action in the drive’s error details.
+- Back up the affected cached file and metadata and compare a separate server copy before asking rclone to refresh the entry.
+- Keep the files available for review when copies differ, files are locked, the cache changes, or recovery is cancelled.
+- Identify damaged cache metadata in diagnostic reports while retaining upload protection until a complete check succeeds.
+- Update the app’s .NET libraries and build tools, preserving background-error reporting after cleanup and the existing .NET 10 requirements.
+
 ## [0.3.53] - 2026-11-27
 
 - Refresh WinFsp status automatically in Settings and drive setup after an external installation, without restarting or resetting edited fields.
