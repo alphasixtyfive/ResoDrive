@@ -124,7 +124,7 @@ public sealed class SyncStatusPresentationTests
             recognized: true);
 
         Assert.Equal("Syncing 50%", result.Primary);
-        Assert.Equal("3 of 8 files · 512 KB of 1.00 MB · 256 KB/s · 12s left", result.Secondary);
+        Assert.Equal("3 of 8 files, 512 KB of 1.00 MB, 256 KB/s, 12s left", result.Secondary);
     }
 
     [Fact]

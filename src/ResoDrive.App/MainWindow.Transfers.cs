@@ -37,6 +37,7 @@ public partial class MainWindow
     {
         if (!HostStatusPresentation.HasUsableMountStatus(response)) return;
         _model.ApplyStatus(response.Mounts, response.MountStatusTruncated);
+        _cacheRecoveryPromptHistory.Observe(response);
         _mountUploadStatusUnavailable = response.MountStatusTruncated;
         _syncStatusAvailable = HostStatusPresentation.HasUsableSyncStatus(response);
         if (_syncStatusAvailable)

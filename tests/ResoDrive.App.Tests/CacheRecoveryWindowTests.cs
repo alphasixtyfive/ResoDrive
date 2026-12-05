@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Threading;
+using ResoDrive.Core.Settings;
 using ResoDrive.Windows;
 
 namespace ResoDrive.App.Tests;
@@ -16,8 +17,58 @@ internal static class CacheRecoveryWindowTests
         {
             Verify(cancel: false);
             Verify(cancel: true);
+            VerifyMountPrompt();
         }
         finally { SynchronizationContext.SetSynchronizationContext(previous); }
+    }
+
+    private static void VerifyMountPrompt()
+    {
+        var driveId = Guid.NewGuid();
+        var settings = new MountSettings { Id = driveId, DisplayName = "Shared files", RemoteName = "test" };
+        var status = new HostMountStatus(driveId, "Failed", "The earlier cache needs review.")
+        {
+            UploadRecoveryRequired = true,
+            CacheRecoverySuggested = true
+        };
+        var dialog = MainWindow.CreateCacheRecoveryPrompt(new MountRow(settings, status), mountAfterRecovery: true);
+        try
+        {
+            dialog.Show();
+            var message = Assert.IsType<TextBlock>(dialog.FindName("MessageText"));
+            Assert.Contains("If it can verify the drive, it will retry the mount.", message.Text, StringComparison.Ordinal);
+            Assert.Contains("Pending uploads", message.Text, StringComparison.Ordinal);
+            var panel = Assert.IsAssignableFrom<Panel>(dialog.FindName("ButtonsPanel"));
+            var buttons = panel.Children.OfType<Button>().ToArray();
+            Assert.Collection(buttons, later =>
+            {
+                Assert.Equal("Later", later.Content);
+                Assert.True(later.IsDefault);
+            }, recover =>
+            {
+                Assert.Equal("Recover and mount", recover.Content);
+                Assert.False(recover.IsDefault);
+            });
+
+            foreach (var scale in new[] { 1d, 1.5d, 2d })
+            {
+                VisualTreeHelper.SetRootDpi(dialog, new DpiScale(scale, scale));
+                dialog.UpdateLayout();
+                var root = Assert.IsAssignableFrom<FrameworkElement>(dialog.Content);
+                foreach (var button in buttons)
+                {
+                    var bounds = button.TransformToAncestor(root).TransformBounds(new Rect(button.RenderSize));
+                    Assert.True(bounds.Left >= 0 && bounds.Right <= root.ActualWidth && bounds.Bottom <= root.ActualHeight);
+                }
+                MainWindowUpdateTests.Capture(root, scale, new Size(dialog.Width, root.ActualHeight), "cache-recovery-prompt");
+            }
+            buttons[0].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal(MessageBoxResult.No, dialog.Result);
+        }
+        finally
+        {
+            if (dialog.IsVisible) dialog.Close();
+        }
     }
 
     private static void Verify(bool cancel)

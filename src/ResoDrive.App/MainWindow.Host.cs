@@ -161,12 +161,12 @@ public partial class MainWindow
         HostRecoveryBanner.Visibility = Visibility.Visible;
         HostRetryButton.Visibility = recoveryExhausted ? Visibility.Visible : Visibility.Collapsed;
         SetLiveText(HostRecoveryText, recoveryExhausted
-            ? $"Connection interrupted · Automatic recovery paused.{FormatHostDetail(detail)}"
-            : $"Connection interrupted · Reconnecting…{FormatHostDetail(detail)}");
+            ? $"Connection interrupted. Automatic recovery paused.{FormatHostDetail(detail)}"
+            : $"Connection interrupted. Reconnecting…{FormatHostDetail(detail)}");
     }
 
     private static string FormatHostDetail(string? detail) =>
-        string.IsNullOrWhiteSpace(detail) ? string.Empty : $"  {detail.Trim()}";
+        string.IsNullOrWhiteSpace(detail) ? string.Empty : $"  {DisplayFormatting.StatusText(detail.Trim())}";
 
     private async void RetryHost_Click(object sender, RoutedEventArgs e) =>
         await ExecuteUiActionAsync(

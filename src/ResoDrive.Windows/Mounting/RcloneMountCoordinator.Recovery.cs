@@ -126,7 +126,11 @@ public sealed partial class RcloneMountCoordinator
                         await _recovery.RecordOrphanAsync(owned, cancellationToken).ConfigureAwait(false);
                         _unverifiedOwnedWork[owned.MountId] = owned;
                         Publish(Snapshot(definition, MountLifecycle.Failed, UnverifiedDriveRecoveryStatus) with
-                            { UploadRecoveryRequired = true, UploadStatusStale = true });
+                            {
+                                UploadRecoveryRequired = true,
+                                UploadStatusStale = true,
+                                CacheRecoverySuggested = definition.Enabled && _recovery.Find(mountId)?.MetadataPath is not null
+                            });
                         continue;
                     }
                     // Migrate a pre-journal launch record after a crash as well, so a
@@ -138,10 +142,10 @@ public sealed partial class RcloneMountCoordinator
                 }
                 var storedControl = await _controls.LoadAsync(owned, cancellationToken).ConfigureAwait(false);
                 var control = storedControl is null ? null : new RcloneControl(storedControl.Address, storedControl.User, storedControl.Password);
-                var session = new Session(process, definition, control);
+                var session = new Session(process, definition, control) { IsRecovered = true };
                 _sessions[mountId] = session;
                 _unverifiedOwnedWork.TryRemove(owned.MountId, out _);
-                Publish(Snapshot(definition, MountLifecycle.Degraded, "Recovered drive · Checking readiness") with
+                Publish(Snapshot(definition, MountLifecycle.Degraded, "Recovered drive. Checking readiness") with
                     { UploadRecoveryRequired = true, UploadStatusStale = true });
                 TrackExitObserver(ObserveExitAsync(session));
             }
@@ -183,6 +187,7 @@ public sealed partial class RcloneMountCoordinator
                     {
                         MountId = id, Lifecycle = MountLifecycle.Failed,
                         UploadRecoveryRequired = true, UploadStatusStale = true,
+                        CacheRecoverySuggested = definitions.TryGetValue(id, out var blocked) && blocked.Enabled,
                         StatusText = PendingCacheStatus(current)
                     });
             }
@@ -233,7 +238,8 @@ public sealed partial class RcloneMountCoordinator
         return (metadata, data);
     }
 
-    private static bool HasUnverifiedCacheFiles(string data, string? metadata, CancellationToken token)
+    private static bool HasUnverifiedCacheFiles(string data, string? metadata, CancellationToken token,
+        HashSet<string>? independentlyOwnedDirectories = null)
     {
         token.ThrowIfCancellationRequested();
         ManagedDataPath.ValidateAncestors(data);
@@ -250,7 +256,10 @@ public sealed partial class RcloneMountCoordinator
                 if (++inspected > 100_000) throw new IOException("Cache data exceeds the inspection limit.");
                 var attributes = File.GetAttributes(entry);
                 if ((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Cache data contains a linked path.");
-                if ((attributes & FileAttributes.Directory) != 0) directories.Push(entry);
+                if ((attributes & FileAttributes.Directory) != 0)
+                {
+                    if (independentlyOwnedDirectories?.Contains(entry) != true) directories.Push(entry);
+                }
                 else if (metadata is null ||
                     ManagedDataPath.Attributes(Path.Combine(metadata, Path.GetRelativePath(data, entry))) is not { } counterpart ||
                     (counterpart & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)

@@ -80,7 +80,7 @@ public partial class MainWindow
                 ? "The managed runtime is invalid and can be repaired"
                 : missing
                     ? $"Download {RcloneBootstrapService.ReleaseVersion}"
-                    : $"{result.Error?.Message ?? "rclone is unavailable"} · Retry the component check");
+                    : DisplayFormatting.JoinSentences(result.Error?.Message ?? "rclone is unavailable", "Retry the component check"));
             UpdateRcloneButtonText.Text = _rcloneRepairRequested ? "Repair" : missing ? "Download" : "Update";
             RefreshRcloneUpdateAction();
             AddMountButton.IsEnabled = false;
@@ -179,7 +179,7 @@ public partial class MainWindow
                 success: !result.Value.UpdateAvailable);
             SetLiveText(ApplicationUpdateStatusText, result.Value.UpdateAvailable
                 ? $"Version {result.Value.AvailableVersion} is available"
-                : $"Installed {result.Value.CurrentVersion} · Up to date");
+                : $"Installed {result.Value.CurrentVersion}. Up to date");
         }
         catch (OperationCanceledException) when (_lifetimeCancellation.IsCancellationRequested)
         {
@@ -305,8 +305,8 @@ public partial class MainWindow
                 if (value.TotalBytes is > 0)
                     ApplicationDownloadProgress.Value = Math.Clamp(value.BytesReceived * 100d / value.TotalBytes.Value, 0, 100);
                 SetProgressText(ApplicationUpdateStatusText, value.TotalBytes is > 0
-                    ? $"Downloading version {update.AvailableVersion} · {value.BytesReceived * 100d / value.TotalBytes.Value:0}%"
-                    : $"Downloading version {update.AvailableVersion} · {value.BytesReceived / 1024d / 1024d:0.0} MB");
+                    ? $"Downloading version {update.AvailableVersion} ({value.BytesReceived * 100d / value.TotalBytes.Value:0}%)"
+                    : $"Downloading version {update.AvailableVersion} ({value.BytesReceived / 1024d / 1024d:0.0} MB)");
             });
             var downloaded = await new ApplicationUpdateService().DownloadInstallerAsync(
                 update,
@@ -477,7 +477,7 @@ public partial class MainWindow
             var status = result.Value.Updated
                 ? repairing
                     ? "Repair complete"
-                    : installing ? "Install complete" : "Update complete · Existing connections keep running"
+                    : installing ? "Install complete" : "Update complete. Existing connections keep running"
                 : "Up to date";
             _rcloneInstalledVersion = result.Value.CurrentVersion;
             await RefreshStatusAsync();
@@ -618,14 +618,14 @@ public partial class MainWindow
         if (progress.Percentage is { } percentage)
         {
             RcloneDownloadProgress.Value = percentage;
-            SetRcloneStatusDetail($"{progress.Message} · {percentage:0}%", announce: false);
+            SetRcloneStatusDetail($"{progress.Message} ({percentage:0}%)", announce: false);
             return;
         }
 
         if (progress.BytesReceived > 0)
         {
             SetRcloneStatusDetail(
-                $"{progress.Message} · {progress.BytesReceived / 1024d / 1024d:0.0} MB",
+                $"{progress.Message} ({progress.BytesReceived / 1024d / 1024d:0.0} MB)",
                 announce: false);
             return;
         }
@@ -639,7 +639,7 @@ public partial class MainWindow
     {
         var text = string.IsNullOrWhiteSpace(_rcloneInstalledVersion)
             ? detail
-            : $"{_rcloneInstalledVersion} · {detail}";
+            : $"{_rcloneInstalledVersion}. {detail}";
         if (announce)
             SetLiveText(RcloneStatusText, text);
         else

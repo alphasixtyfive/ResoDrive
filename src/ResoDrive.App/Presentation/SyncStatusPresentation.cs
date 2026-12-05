@@ -64,7 +64,7 @@ internal static class SyncStatusPresentation
             parts.Add($"{DisplayFormatting.Bytes(status.SpeedBytesPerSecond.Value)}/s");
         if (status.EtaSeconds is >= 1 and < 31_536_000)
             parts.Add($"{DisplayFormatting.Duration(status.EtaSeconds.Value)} left");
-        return parts.Count > 0 ? string.Join(" · ", parts)
+        return parts.Count > 0 ? string.Join(", ", parts)
             : status.Errors > 0 ? "Waiting to retry automatically"
             : transferStarted ? "Waiting for transfer progress" : "Preparing files";
     }
@@ -85,7 +85,7 @@ internal static class SyncStatusPresentation
         var completed = DisplayFormatting.Timestamp(status.CompletedAt);
         if (completed.Length > 0)
             parts.Add(completed);
-        return string.Join(" · ", parts);
+        return string.Join(", ", parts);
     }
 
     private static string FailureDetail(HostSyncStatus? status)
@@ -94,12 +94,23 @@ internal static class SyncStatusPresentation
         var completed = DisplayFormatting.Timestamp(status?.CompletedAt);
         if (string.IsNullOrWhiteSpace(message) || message.Equals("Failed", StringComparison.OrdinalIgnoreCase))
             return completed;
-        return completed.Length == 0 ? message : $"{message} · {completed}";
+        return DisplayFormatting.JoinSentences(DisplayFormatting.StatusText(message), completed);
     }
 }
 
 internal static class DisplayFormatting
 {
+    // Older hosts separate status clauses with a middle dot.
+    internal static string StatusText(string message) => message.Replace(" \u00B7 ", ". ", StringComparison.Ordinal);
+
+    internal static string JoinSentences(string first, string second)
+    {
+        if (first.Length == 0) return second;
+        if (second.Length == 0) return first;
+        var separator = first[^1] is '.' or '?' or '!' or ':' or '…' ? " " : ". ";
+        return first + separator + second;
+    }
+
     internal static string Timestamp(DateTimeOffset? value) =>
         value is null ? string.Empty : Timestamp(value.Value.LocalDateTime);
 

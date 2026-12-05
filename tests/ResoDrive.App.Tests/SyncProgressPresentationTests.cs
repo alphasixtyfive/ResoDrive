@@ -84,7 +84,7 @@ public sealed class SyncProgressPresentationTests
 
         Assert.Same(status, row.TransferStatus);
         Assert.Equal("Syncing", row.StatusPrimary);
-        Assert.Equal("1.00 KB · 256 B/s", row.StatusSecondary);
+        Assert.Equal("1.00 KB, 256 B/s", row.StatusSecondary);
         Assert.Equal(row.StatusSecondary, transfer.ProgressText);
         Assert.Equal(Visibility.Collapsed, transfer.ProgressVisibility);
     }

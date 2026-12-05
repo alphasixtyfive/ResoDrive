@@ -53,7 +53,7 @@ public sealed class SyncTransferPresentationTests
         Assert.Equal(2, model.Transfers.Count);
         Assert.Equal(25, model.Transfers[0].Percent);
         var download = SyncFile(model, sync);
-        Assert.Equal("Cloud · Documents", download.Name);
+        Assert.Equal("Documents (Cloud)", download.Name);
         Assert.Contains("Copy from remote", download.Detail, StringComparison.Ordinal);
         Assert.Contains("1 of 3 files", download.Detail, StringComparison.Ordinal);
         Assert.DoesNotContain("/s", download.Detail, StringComparison.Ordinal);
@@ -232,7 +232,7 @@ public sealed class SyncTransferPresentationTests
         var model = new TransfersViewModel();
         model.Update([], false, [old, current], 1, syncStatusAvailable: true);
 
-        Assert.Equal(current.Name, Assert.Single(model.Transfers).Name.Split(" · ")[1]);
+        Assert.Equal($"{current.Name} ({current.MountName})", Assert.Single(model.Transfers).Name);
         Assert.Empty(model.Summary);
         current.MarkStatusUnavailable();
         model.Update([], false, [old, current], 0, syncStatusAvailable: true);
@@ -299,7 +299,7 @@ public sealed class SyncTransferPresentationTests
         var model = new TransfersViewModel();
         model.Update([], false, [job], 1);
 
-        Assert.StartsWith(detail + " · Syncing", Assert.Single(model.Transfers).Detail, StringComparison.Ordinal);
+        Assert.StartsWith(detail + ". Syncing", Assert.Single(model.Transfers).Detail, StringComparison.Ordinal);
         Assert.Empty(model.Summary);
     }
 

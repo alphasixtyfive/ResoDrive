@@ -22,6 +22,22 @@ public sealed partial class RcloneMountCoordinator
     private static string CacheArchiveDirectory(ApplicationPaths paths, Guid mountId) =>
         Path.Combine(paths.Cache, "recovery", mountId.ToString("N"));
 
+    public async Task<OperationResult> RecoverCacheAndMountAsync(MountId id, CancellationToken token = default)
+    {
+        var original = await RecoverOriginalCacheProcessAsync(id, token).ConfigureAwait(false);
+        if (!original.Succeeded)
+            return Result.Failure(original.Error!.Code, original.Error.Message, original.Error.IsTransient);
+        if (original.Value == true) return Result.Success();
+        // A legacy record is retired inside the launch transaction. The proof
+        // may rely on scopes of other live drives and the current configuration.
+        if (_recovery.Find(id) is { MetadataPath: not null })
+        {
+            var archive = await ArchiveOfflineCacheAsync(id, token).ConfigureAwait(false);
+            if (!archive.Succeeded) return archive;
+        }
+        return await StartAsync(id, token).ConfigureAwait(false);
+    }
+
     public async Task<OperationResult> ArchiveOfflineCacheAsync(MountId id, CancellationToken token = default)
     {
         var operationGate = OperationGate(id);
@@ -43,7 +59,7 @@ public sealed partial class RcloneMountCoordinator
                     await ValidateCacheArchiveOwnershipAsync(definition, entry, deadline.Token).ConfigureAwait(false);
                     using var lease = await _cacheAccountData.AcquireAsync(deadline.Token).ConfigureAwait(false);
                     if (!await RecoveryCacheIsCleanAsync(entry, deadline.Token).ConfigureAwait(false))
-                        return Result.Failure("cache.archive_unknown", "ResoDrive could not identify this drive's cache folders safely. Reconnect its original configuration.", true);
+                        return Result.Failure("cache.archive_unknown", "ResoDrive could not identify this drive's earlier cache. Choose Recover and mount to check whether the drive can reconnect safely.", true);
                     await _recovery.RemoveAsync(id, deadline.Token).ConfigureAwait(false);
                 }
                 else
@@ -54,7 +70,7 @@ public sealed partial class RcloneMountCoordinator
                 _restartAttempts.TryRemove(id, out _);
                 _pausedRecovery.TryRemove(id, out _);
                 RetireConnectionWait(id);
-                ClearRecoverySnapshot(id);
+                ClearRecoverySnapshot(id, entry);
                 return Result.Success();
             }
             finally { _launchGate.Release(); }

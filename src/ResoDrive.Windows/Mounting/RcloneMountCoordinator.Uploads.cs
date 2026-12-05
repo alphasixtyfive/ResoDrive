@@ -82,15 +82,20 @@ public sealed partial class RcloneMountCoordinator
             var transfers = await ReadTransfersAsync(session, cancellationToken).ConfigureAwait(false);
             if (session.Stopping || ProcessTermination.HasExitedOrUnavailable(session.Process))
                 return;
-            PublishTransfers(session, Snapshot(session.Definition, ready && !transfers.HasCacheError ? MountLifecycle.Mounted : MountLifecycle.Degraded,
+            var snapshot = Snapshot(session.Definition, ready && !transfers.HasCacheError ? MountLifecycle.Mounted : MountLifecycle.Degraded,
                 ready
                     ? transfers.Description
-                    : "Drive is not responding · " + transfers.Description + " · Checking again automatically"), transfers);
+                    : "Drive is not responding. " + transfers.Description + ". Checking again automatically") with
+            {
+                CacheRecoverySuggested = session.IsRecovered && !ready && session.Control is not null &&
+                    _recovery.Find(session.Definition.Id)?.MetadataPath is not null
+            };
+            PublishTransfers(session, snapshot, transfers);
         }
         catch (Exception exception) when (Expected(exception))
         {
             if (!session.Stopping && !ProcessTermination.HasExitedOrUnavailable(session.Process))
-                PublishTransfers(session, Snapshot(session.Definition, MountLifecycle.Degraded, "Drive status unavailable · Checking again automatically"),
+                PublishTransfers(session, Snapshot(session.Definition, MountLifecycle.Degraded, "Drive status unavailable. Checking again automatically"),
                     new(null, session.LastTransfers) { Generation = Volatile.Read(ref session.CacheGeneration), CacheMetadataInvalid = session.CacheMetadataInvalid });
         }
         finally { gate.Release(); }

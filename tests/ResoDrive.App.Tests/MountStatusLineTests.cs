@@ -32,7 +32,7 @@ public sealed class MountStatusLineTests
         var pending = idle with { UploadsInProgress = 1, UploadsQueued = 2 };
         model.ApplyStatus([pending]);
         Assert.Same(row, Assert.Single(model.Mounts));
-        Assert.Equal("↑ 1 uploading · 2 queued", row.StatusLine);
+        Assert.Equal("↑ 1 uploading, 2 queued", row.StatusLine);
         Assert.Equal(Visibility.Visible, row.StatusVisibility);
 
         model.ApplyStatus([pending with { UploadStatusChecking = true, UploadStatusStale = true }]);
@@ -56,7 +56,7 @@ public sealed class MountStatusLineTests
     {
         var row = new MountRow(Mount(), Status(lifecycle) with { UploadsQueued = pending ? 2 : 0 });
         row.MarkHostUnavailable();
-        Assert.Equal($"{reason} · Background host unavailable" + (pending ? " · Uploads pending" : string.Empty), row.StatusLine);
+        Assert.Equal($"{reason}. Background host unavailable" + (pending ? ". Uploads pending" : string.Empty), row.StatusLine);
         Assert.Equal(Visibility.Visible, row.StatusVisibility);
         if (lifecycle == "Failed")
         {
@@ -78,7 +78,7 @@ public sealed class MountStatusLineTests
         Assert.Equal(Visibility.Visible, row.StatusVisibility);
         Assert.Equal(ColorOf(StatusPalette.Warning), ColorOf(row.StatusLineBrush));
         row.MarkHostUnavailable();
-        Assert.Equal("Background host unavailable · Cache recovery required", row.StatusLine);
+        Assert.Equal("Background host unavailable. Cache recovery required", row.StatusLine);
     }
 
     [Fact]
@@ -92,7 +92,7 @@ public sealed class MountStatusLineTests
         Assert.Contains("1 upload error", row.StatusLine, StringComparison.Ordinal);
         Assert.Equal(ColorOf(StatusPalette.Warning), ColorOf(row.StatusLineBrush));
         row.MarkHostUnavailable();
-        Assert.Equal("Background host unavailable · 1 upload error", row.StatusLine);
+        Assert.Equal("Background host unavailable. 1 upload error", row.StatusLine);
         Assert.Equal(ColorOf(StatusPalette.Warning), ColorOf(row.StatusBrush));
     }
 
@@ -136,16 +136,18 @@ public sealed class MountStatusLineTests
         Assert.Equal(Visibility.Visible, row.StatusVisibility);
     }
 
-    [Fact]
-    public void DegradedChecksShowTheReasonWithRawDetailInATooltip()
+    [Theory]
+    [InlineData(" \u00B7 ")]
+    [InlineData(". ")]
+    public void DegradedChecksShowTheReasonAndNormalizeLegacyDetail(string separator)
     {
         var row = new MountRow(Mount(), Status("Degraded") with
         {
-            Status = "Checking uploads · Close open documents and wait for confirmation · Wait before disconnecting",
+            Status = $"Checking uploads{separator}Close open documents and wait for confirmation{separator}Wait before disconnecting",
             UploadStatusChecking = true, UploadStatusStale = true,
         });
         Assert.Equal("Uploads could not be verified", row.StatusLine);
-        Assert.Contains("Wait before disconnecting", row.StatusToolTip, StringComparison.Ordinal);
+        Assert.Contains("Checking uploads. Close open documents and wait for confirmation. Wait before disconnecting", row.StatusToolTip, StringComparison.Ordinal);
         Assert.Equal(Visibility.Visible, row.StatusVisibility);
     }
 

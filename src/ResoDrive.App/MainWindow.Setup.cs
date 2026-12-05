@@ -67,7 +67,7 @@ public partial class MainWindow
         }
 
         _model.AddLogEntry("Drive added",
-            $"{provisioning.NewMount.DisplayName} · {provisioning.ConnectionSummary}", LogSeverity.Success);
+            $"{provisioning.NewMount.DisplayName} ({provisioning.ConnectionSummary})", LogSeverity.Success);
         if (reloadHost) await RefreshStatusAsync();
         if (outcome.MountWarning is not null)
         {

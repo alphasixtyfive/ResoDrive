@@ -47,6 +47,26 @@ internal static class VfsStatusReader
         }
     }
 
+    internal static async Task<int?> ReadProcessIdAsync(string address, string user, string password,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var endpoint = ControlEndpoint(address);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(3));
+            var json = await ReadJsonAsync(endpoint, "core/pid", user, password, timeout.Token).ConfigureAwait(false);
+            if (json is null) return null;
+            using var document = JsonDocument.Parse(json);
+            var result = document.RootElement;
+            return result.ValueKind == JsonValueKind.Object && result.TryGetProperty("pid", out var pid) &&
+                pid.ValueKind == JsonValueKind.Number && pid.TryGetInt32(out var value) && value > 0 ? value : null;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { return null; }
+        catch (Exception exception) when (exception is HttpRequestException or IOException or JsonException or ArgumentException)
+        { return null; }
+    }
+
     internal static async Task<bool> RequestQuitAsync(string address, string user, string password,
         CancellationToken cancellationToken)
     {

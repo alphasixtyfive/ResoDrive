@@ -196,7 +196,11 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
                 mountId,
                 pending,
                 (_, current) => current.Lifecycle is MountLifecycle.Stopped or MountLifecycle.Failed
-                    ? pending
+                    ? pending with
+                    {
+                        CacheRecoverySuggested = current.CacheRecoverySuggested,
+                        UploadRecoveryRequired = current.UploadRecoveryRequired
+                    }
                     : current);
         }
     }
@@ -208,11 +212,14 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
         while (_snapshots.TryGetValue(mountId, out var snapshot) &&
             snapshot.Lifecycle is MountLifecycle.Starting or MountLifecycle.Stopping)
         {
+            var live = _sessions.ContainsKey(mountId);
+            var hasRecovery = _recovery.Find(mountId) is not null;
             var failed = snapshot with
             {
-                Lifecycle = _sessions.ContainsKey(mountId) ? MountLifecycle.Degraded : MountLifecycle.Failed,
+                Lifecycle = live ? MountLifecycle.Degraded : MountLifecycle.Failed,
                 StatusText = message, UploadStatusStale = true, UploadStatusChecking = false,
-                UploadRecoveryRequired = snapshot.UploadRecoveryRequired || _recovery.Find(mountId) is not null,
+                UploadRecoveryRequired = snapshot.UploadRecoveryRequired || hasRecovery,
+                CacheRecoverySuggested = !live && snapshot.CacheRecoverySuggested && hasRecovery,
             };
             if (_snapshots.TryUpdate(mountId, failed, snapshot)) return;
         }
@@ -319,6 +326,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
         var operationGate = OperationGate(mountId);
         await operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         var launchReserved = false;
+        FileStream? recoveryLease = null;
         try
         {
             if (!ConnectionRequestIsCurrent(mountId, connectionGeneration) ||
@@ -367,11 +375,14 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
             if (HasUnverifiedMountConflict(definition))
                 return Result.Failure("mount.recovery_unknown", "A surviving process may still be using this drive or its cache. Restore its original configuration before reconnecting.", true);
             CacheArchivePlan? archive = null;
+            MountRecoveryEntry? unlocatedRecovery = null;
             if (_recovery.Find(mountId) is { } recovery &&
                 (!MountRecoveryStore.Matches(recovery, definition) ||
                     recovery.ConfigFingerprint is not null && recovery.ConfigFingerprint != configFingerprint))
             {
-                if (await RecoveryCacheIsCleanAsync(recovery, cancellationToken).ConfigureAwait(false))
+                if (recovery.MetadataPath is null)
+                    unlocatedRecovery = recovery;
+                else if (await RecoveryCacheIsCleanAsync(recovery, cancellationToken).ConfigureAwait(false))
                     await _recovery.RemoveAsync(mountId, cancellationToken).ConfigureAwait(false);
                 else
                 {
@@ -411,6 +422,21 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
             }
 
             if (!ConnectionRequestIsCurrent(mountId, connectionGeneration)) return Result.Success();
+            if (unlocatedRecovery is not null)
+            {
+                using var recoveryDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                recoveryDeadline.CancelAfter(CacheArchiveTimeout);
+                try
+                {
+                    recoveryLease = await _cacheAccountData.AcquireAsync(recoveryDeadline.Token).ConfigureAwait(false);
+                    if (!await TryRetireUnlocatedCacheAsync(definition, unlocatedRecovery, configFingerprint, recoveryDeadline.Token).ConfigureAwait(false))
+                        return Fail(definition, "mount.cache_identity_changed", CacheIdentityChangedStatus);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    return Fail(definition, "mount.cache_identity_changed", CacheIdentityChangedStatus);
+                }
+            }
             if (archive is not null)
                 await ArchivePlanAsync(definition, archive, cancellationToken).ConfigureAwait(false);
             await _recovery.RecordAsync(definition, _recovery.Find(mountId)?.MetadataPath, cancellationToken, configFingerprint).ConfigureAwait(false);
@@ -434,6 +460,8 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
             // Commit the user's start only once its running process is durably owned.
             if (intent == StartIntent.Manual) CommitManualStart(mountId);
             TrackExitObserver(ObserveExitAsync(session));
+            recoveryLease?.Dispose();
+            recoveryLease = null;
             _launchGate.Release();
             launchReserved = false;
             if (!await ReadyAsync(session, cancellationToken).ConfigureAwait(false))
@@ -467,6 +495,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
         }
         finally
         {
+            recoveryLease?.Dispose();
             if (cancellationToken.IsCancellationRequested && expectedWait is not null && !_sessions.ContainsKey(mountId))
                 RestoreConnectionWait(mountId, expectedWait, connectionGeneration);
             if (_waitingConnections.TryGetValue(mountId, out var connectionWait) && connectionWait.Generation == connectionGeneration &&
@@ -513,7 +542,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
             if (transfers.BlocksStop)
             {
                 PublishTransfers(session, Snapshot(definition, MountLifecycle.Degraded,
-                    transfers.Description + " · Wait before disconnecting"), transfers);
+                    transfers.Description + ". Wait before disconnecting"), transfers);
                 return Result.Failure("mount.uploads_pending", "Close open documents and wait for uploads to finish before disconnecting.", true);
             }
             lock (session.StatusGate)
@@ -571,7 +600,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
     }
 
     private void PublishRecoveryPaused(MountDefinition definition) =>
-        Publish(Snapshot(definition, MountLifecycle.Stopped, "Disconnected · Cached uploads will resume when reconnected") with
+        Publish(Snapshot(definition, MountLifecycle.Stopped, "Disconnected. Cached uploads will resume when reconnected") with
         { UploadRecoveryRequired = true, UploadStatusStale = true });
 
     private async Task ObserveExitAsync(Session session)
@@ -801,6 +830,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
 
     private async Task<string> ConfigFingerprintAsync(MountDefinition definition, CancellationToken token)
     {
+        _connectionEndpoints.TryRemove(definition.Id, out _);
         if (File.Exists(_paths.ConfigSecretFile))
         {
             var remotes = await new RcloneRemoteConfigurationAccess().ReadAsync(_rclonePath, _configPath,
@@ -1000,7 +1030,8 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
             Lifecycle = MountLifecycle.Failed,
             StatusText = message,
             UploadRecoveryRequired = _recovery.Find(definition.Id) is not null,
-            UploadStatusStale = _recovery.Find(definition.Id) is not null
+            UploadStatusStale = _recovery.Find(definition.Id) is not null,
+            CacheRecoverySuggested = definition.Enabled && code == "mount.cache_identity_changed"
         });
         return Result.Failure(code, message);
     }
@@ -1041,6 +1072,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
         public Process Process { get; } = process;
         public MountDefinition Definition { get; } = definition;
         public RcloneControl? Control { get; } = control;
+        public bool IsRecovered { get; init; }
         public SemaphoreSlim CleanupGate { get; } = new(1, 1);
         public SemaphoreSlim TransferGate { get; } = new(1, 1);
         public VfsTransferStatus? LastTransfers { get; set; }

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Reflection;
+using System.Text.Json;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using ResoDrive.Core.Contracts;
@@ -13,6 +14,35 @@ namespace ResoDrive.App.Tests;
 
 public sealed class WorkerQueueTests
 {
+    [Fact]
+    public async Task ConfirmedCacheRecoveryArchivesAndStartsTheSameDrive()
+    {
+        await using var fixture = new Fixture(pendingCache: true);
+        await fixture.PrepareOfflineRecoveryAsync();
+        var request = new HostRequest("recover-cache", fixture.Definition.Id.Value,
+            ExpectedHostBaseDirectory: AppContext.BaseDirectory);
+
+        var unconfirmed = await fixture.CommandAsync(request);
+
+        Assert.Equal("cache.archive_confirmation", unconfirmed.ErrorCode);
+        Assert.False(fixture.HasMountOperation);
+        Assert.Equal("keep this file", await File.ReadAllTextAsync(fixture.PendingFile));
+
+        var confirmed = await fixture.CommandAsync(request with { Confirmed = true });
+
+        Assert.True(confirmed.Succeeded, confirmed.ErrorMessage);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (fixture.HasMountOperation)
+            await Task.Delay(10, deadline.Token);
+        var snapshot = Assert.Single(fixture.Mounts.GetSnapshots());
+        Assert.Equal(MountLifecycle.WaitingForConnection, snapshot.Lifecycle);
+        Assert.True(snapshot.CacheArchiveAvailable);
+        Assert.False(File.Exists(fixture.PendingFile));
+        var archived = Assert.Single(Directory.GetFiles(fixture.CacheArchiveDirectory, "pending.txt", SearchOption.AllDirectories),
+            file => Path.GetDirectoryName(file)!.EndsWith("files", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal("keep this file", await File.ReadAllTextAsync(archived));
+    }
+
     [Fact]
     public async Task StopRetiresAConnectionRetryQueuedBehindOtherDrives()
     {
@@ -205,8 +235,21 @@ public sealed class WorkerQueueTests
             Id = MountId.New(), DisplayName = "Disposable drive", RemoteName = "fixture", Target = new MountTarget.Drive('R'),
         };
         internal EmptyInventory Inventory { get; } = new();
-        internal Fixture(bool connectionWait = false, Func<CancellationToken, Task<bool>>? probe = null)
+        internal string PendingFile => Path.Combine(_paths.Cache, "vfs", "fixture", "pending.txt");
+        internal string CacheArchiveDirectory => RcloneMountCoordinator.GetCacheArchiveDirectory(_paths, Definition.Id.Value);
+        internal Fixture(bool connectionWait = false, Func<CancellationToken, Task<bool>>? probe = null, bool pendingCache = false)
         {
+            if (pendingCache)
+            {
+                var metadata = Path.Combine(_paths.Cache, "vfsMeta", "fixture");
+                Directory.CreateDirectory(metadata);
+                Directory.CreateDirectory(Path.GetDirectoryName(PendingFile)!);
+                File.WriteAllText(PendingFile, "keep this file");
+                File.WriteAllText(Path.Combine(metadata, "pending.txt"), """{"Dirty":true,"Size":14}""");
+                File.WriteAllText(Path.Combine(_paths.Root, "mount-upload-recovery.json"), JsonSerializer.Serialize(
+                    new[] { new MountRecoveryEntry(Definition.Id.Value, "fixture:", [], Definition.DisplayName, metadata) },
+                    JsonSerializerOptions.Web));
+            }
             Mounts = new(_paths.RcloneExecutable, _paths.ConfigFile, _paths, Inventory)
             {
                 ConnectionProbe = (_, token) => probe?.Invoke(token) ?? Task.FromResult(false),
@@ -217,12 +260,20 @@ public sealed class WorkerQueueTests
             typeof(Worker).GetField("_mounts", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(_worker, Mounts);
             typeof(Worker).GetField("_settings", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(_worker,
                 new ManagerSettings { Mounts = [MountDefinitionMapper.ToSettings(Definition)] });
+            if (pendingCache)
+                typeof(Worker).GetField("_definitions", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(_worker,
+                    new List<MountDefinition> { Definition });
         }
-        internal async Task WaitForConnectionAsync()
+
+        internal async Task PrepareOfflineRecoveryAsync()
         {
             await File.WriteAllTextAsync(_paths.RcloneExecutable, "Disposable engine placeholder; it must not launch while offline.");
             await File.WriteAllTextAsync(_paths.ConfigFile, "[fixture]\ntype = webdav\nurl = https://files.example/\n");
-            Assert.True((await Mounts.ReconcileAsync([Definition])).Succeeded);
+            Assert.True((await Mounts.ReconcileAsync([Definition], (_, _) => { }, CancellationToken.None)).Succeeded);
+        }
+        internal async Task WaitForConnectionAsync()
+        {
+            await PrepareOfflineRecoveryAsync();
             Assert.True((await Mounts.StartAsync(Definition.Id)).Succeeded);
             Assert.Equal(MountLifecycle.WaitingForConnection, Assert.Single(Mounts.GetSnapshots()).Lifecycle);
         }

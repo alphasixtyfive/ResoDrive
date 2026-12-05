@@ -19,9 +19,9 @@ public sealed record VfsTransferStatus(long Queued, long Uploading, long Errors,
     public string Description => OutOfSpace
         ? "Cache is out of space. Free local disk space before continuing."
         : Errors > 0
-            ? $"{Errors} cache errors · {Queued} queued · {Uploading} uploading · {Dirty} waiting for close"
+            ? $"{Errors} cache errors, {Queued} queued, {Uploading} uploading, {Dirty} waiting for close"
             : Queued > 0 || Uploading > 0 || Dirty > 0
-                ? $"{Queued} queued · {Uploading} uploading · {Dirty} waiting for close"
+                ? $"{Queued} queued, {Uploading} uploading, {Dirty} waiting for close"
                 : "No queued uploads";
 
     internal static VfsTransferStatus? Parse(string json)

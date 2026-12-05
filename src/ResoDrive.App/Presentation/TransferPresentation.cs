@@ -112,13 +112,13 @@ internal sealed class TransfersViewModel : NotifyBase
         {
             var detail = UploadPresentation.FileState(file);
             if (retainProgress && file.State == MountUploadState.Uploading)
-                detail += " · updating status";
+                detail += " (updating status)";
             else if (waitingForConnection)
                 detail = "Waiting for connection";
             else if (fileStatusUnavailable)
                 detail = "Waiting for upload status";
             var showProgress = (!fileStatusUnavailable || retainProgress) && file.State == MountUploadState.Uploading;
-            rows.Add(new($"file:{mount.Id}:{file.RelativePath}", $"{mount.Name} · {file.RelativePath}", detail,
+            rows.Add(new($"file:{mount.Id}:{file.RelativePath}", $"{file.RelativePath} ({mount.Name})", detail,
                 file.BytesTransferred, file.TotalBytes, fileStatusUnavailable ? null : file.SpeedBytesPerSecond, showProgress));
         }
 
@@ -148,7 +148,7 @@ internal sealed class TransfersViewModel : NotifyBase
             content.Pending = true;
             representedSyncs++;
             var key = $"sync:{job.MountId}:{job.Id}";
-            var name = $"{job.MountName} · {job.Name}";
+            var name = $"{job.Name} ({job.MountName})";
             if (unavailable || status is null)
             {
                 rows.Add(new(key, name, "Waiting for sync status. Checking again automatically."));
@@ -163,13 +163,13 @@ internal sealed class TransfersViewModel : NotifyBase
                 {
                     BytesTransferred = null, SpeedBytesPerSecond = null, EtaSeconds = null,
                 }, recognized: true, transferStarted: job.HasTransferred);
-            var detail = $"{(hasMode ? job.ModeLabel : "Sync")} · {text.Primary}";
+            var detail = $"{(hasMode ? job.ModeLabel : "Sync")}. {text.Primary}";
             var hasFileCounts = status.TotalTransfers > 0 || status.TotalChecks > 0;
-            if (hasFileCounts) detail += $" · {text.Secondary}";
+            if (hasFileCounts) detail += $", {text.Secondary}";
             if (status.Errors > 0)
             {
                 content.NeedsAttention = true;
-                detail += $" · {status.Errors} transfer {(status.Errors == 1 ? "error" : "errors")}";
+                detail += $", {status.Errors} transfer {(status.Errors == 1 ? "error" : "errors")}";
             }
             var progress = SyncProgressText(status);
             if (progress.Length == 0 && !hasFileCounts && status.ProgressPercent is null)
@@ -234,7 +234,7 @@ internal sealed class TransfersViewModel : NotifyBase
         if (status.EtaSeconds is >= 1 and < 31_536_000)
         {
             var remaining = $"{DisplayFormatting.Duration(status.EtaSeconds.Value)} left";
-            progress = progress.Length == 0 ? remaining : $"{progress} · {remaining}";
+            progress = progress.Length == 0 ? remaining : $"{progress}, {remaining}";
         }
         return progress;
     }

@@ -78,7 +78,7 @@ public partial class MainWindow : WpfWindow
         _startInBackground = startInBackground;
         InitializeComponent();
         StatusVisuals.ApplyPending(ApplicationUpdateStatusIcon);
-        SetLiveText(ApplicationUpdateStatusText, $"Installed {ProductInfo.Version} · Checking for updates…");
+        SetLiveText(ApplicationUpdateStatusText, $"Installed {ProductInfo.Version}. Checking for updates…");
         SourceInitialized += (_, _) =>
         {
             WindowAppearance.ApplyDarkTitleBar(this);
@@ -256,6 +256,7 @@ public partial class MainWindow : WpfWindow
         try
         {
             await RefreshStatusAsync();
+            await OfferCacheRecoveryAsync();
             if (IsStartupReady && IsVisible && SettingsPage.Visibility == Visibility.Visible)
                 await UpdateWinFspStatusAsync();
         }
@@ -482,6 +483,11 @@ public partial class MainWindow : WpfWindow
                 () => TryRecoverHostAsync(userInitiated: true));
             return;
         }
+        if (row.CanRecoverCacheAndMount)
+        {
+            await ExecuteUiActionAsync(CacheRecoveryFailureTitle, () => ArchiveMountCacheAsync(row));
+            return;
+        }
         var command = row.ShouldStop ? "stop" : "start";
         await ExecuteUiActionAsync(
             "Mount action failed",
@@ -518,9 +524,9 @@ public partial class MainWindow : WpfWindow
             { Owner = this }.ShowDialog();
             return;
         }
-        if (row.CanArchiveOfflineCache)
+        if (row.CanRecoverCacheAndMount || (!row.Enabled && row.CanArchiveOfflineCache))
         {
-            await ExecuteUiActionAsync("Cache recovery could not finish", () => ArchiveMountCacheAsync(row));
+            await ExecuteUiActionAsync(CacheRecoveryFailureTitle, () => ArchiveMountCacheAsync(row));
             return;
         }
         if (row.CacheArchiveAvailable)
@@ -537,29 +543,6 @@ public partial class MainWindow : WpfWindow
         }
         if (!string.IsNullOrWhiteSpace(row.ErrorDetail))
             ShowError($"{row.Name} could not be mounted", row.ErrorDetail);
-    }
-
-    private async Task ArchiveMountCacheAsync(MountRow row)
-    {
-        var reason = string.IsNullOrWhiteSpace(row.ErrorDetail) ? string.Empty : $"{row.ErrorDetail}\n\n";
-        if (!WpfMessageBox.Confirm(this,
-                reason + "Set aside this drive's cached files so it can mount with an empty cache. Saved files stay on this PC. Any pending uploads in those files will stop retrying.",
-                $"Recover cache for {row.Name}?", "Set aside cache", affirmativeIsDefault: false))
-            return;
-
-        var response = await HostClient.SendAsync(new HostRequest("archive-cache", row.Id, Confirmed: true),
-            _lifetimeCancellation.Token);
-        if (!CanInteractWithHost) return;
-        if (!response.Succeeded)
-            throw new InvalidOperationException(response.ErrorMessage ?? "ResoDrive could not set aside the cache.");
-        ApplyTransferStatus(response);
-        UpdateTrayStatus();
-        if (response.Mounts?.Any(mount => mount.MountId == row.Id && mount.CacheArchiveAvailable) == true)
-        {
-            if (WpfMessageBox.Confirm(this, "The saved files are in the cache archive. You can mount the drive again.",
-                    "Cache files saved", "Open cache archive", "Close", affirmativeIsDefault: false))
-                OpenMountCacheArchive(row);
-        }
     }
 
     private void OpenMountCacheArchive(MountRow row)
@@ -754,6 +737,11 @@ public partial class MainWindow : WpfWindow
             await TryRecoverHostAsync(userInitiated: true);
             return TrayActionResult.SilentSuccess();
         }
+        if (row.CanRecoverCacheAndMount)
+        {
+            await OpenCacheRecoveryFromTrayAsync(row.Id);
+            return TrayActionResult.SilentSuccess();
+        }
         var command = row.ShouldStop ? "stop" : "start";
         if (command == "start" && _rcloneMutationBusy)
             return TrayActionResult.Failure("rclone is being updated", "Try again when the component operation finishes.");
@@ -829,6 +817,12 @@ public partial class MainWindow : WpfWindow
     {
         RefreshTransfersPresentation();
         var mounts = UploadMountRows();
+        var cacheRecovery = UnpromptedCacheRecovery();
+        var recoveryNotice = cacheRecovery is null ? null : TrayActionResult.Warning(
+            $"{cacheRecovery.Name} needs cache recovery", "Select this notification to review the recovery and mount the drive.");
+        var showRecoveryNotice = cacheRecovery is not null && !_cacheRecoveryActive &&
+            (!IsVisible || !IsActive || MountsPage.Visibility != Visibility.Visible) &&
+            _cacheRecoveryPromptHistory.TryMarkNotification(cacheRecovery.Id);
         var uploadWarning = _powerProtectionUnavailable ||
             (_mountUploadStatusUnavailable && _model.Mounts.Any(mount => mount.ShouldStop || mount.NeedsHostRecovery)) ||
             mounts.Any(mount => mount.UploadNeedsAttention &&
@@ -842,7 +836,10 @@ public partial class MainWindow : WpfWindow
             attentionStatusConfirmed: !_mountUploadStatusUnavailable && _syncStatusAvailable &&
                 mounts.All(mount => mount.UploadStatus?.UploadStatusStale != true &&
                     mount.UploadStatus?.UploadStatusChecking != true && !UploadPresentation.HasPending(mount.UploadStatus)),
-            immediateAttention: _powerProtectionUnavailable || mounts.Any(mount => mount.UploadStatus?.UploadRecoveryRequired == true));
+            immediateAttention: _powerProtectionUnavailable || mounts.Any(mount => mount.UploadStatus?.UploadRecoveryRequired == true),
+            attentionResult: recoveryNotice,
+            onAttentionClick: cacheRecovery is null ? null : () => _ = OpenCacheRecoveryFromTrayAsync(cacheRecovery.Id),
+            showAttentionNow: showRecoveryNotice);
     }
 
     private void OpenAbout_Click(object sender, RoutedEventArgs e) =>

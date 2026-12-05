@@ -38,7 +38,7 @@ public sealed partial class ShellViewModel
             _mountLogObservations[mount.Id] = observation = new(_clock);
         var previous = observation.Lifecycle;
         var location = mount.Target.DriveLetter is char letter ? $"{letter}:" : mount.RemoteName;
-        var detail = $"{location} · {status.Status}";
+        var detail = $"{DisplayFormatting.StatusText(status.Status)} ({location})";
         var errors = UploadPresentation.Errors(status) > 0;
         var recovery = status.UploadRecoveryRequired;
         var confirmed = !status.UploadStatusChecking && !status.UploadStatusStale;
@@ -56,21 +56,21 @@ public sealed partial class ShellViewModel
                 _ => (string.Empty, LogSeverity.Information)
             };
             if (outcome.Item1.Length > 0)
-                AddLogEntry($"{outcome.Item1} · {mount.DisplayName}", detail, outcome.Item2);
+                AddLogEntry($"{outcome.Item1} ({mount.DisplayName})", detail, outcome.Item2);
         }
         else if (lifecycle == MountLifecycle.Failed && !observation.FailureReported)
-            AddLogEntry($"Drive failed · {mount.DisplayName}", detail, LogSeverity.Error);
+            AddLogEntry($"Drive failed ({mount.DisplayName})", detail, LogSeverity.Error);
         if (lifecycle == MountLifecycle.Failed) observation.FailureReported = true;
         if (lifecycle == MountLifecycle.Mounted && confirmed && !errors && !recovery &&
             (transition == AttentionTransition.Recovered ||
                 (!observation.Attention.IsActive && previous is not null && previous != MountLifecycle.Mounted)))
-            AddLogEntry($"Mounted · {mount.DisplayName}", detail, LogSeverity.Success);
+            AddLogEntry($"Mounted {mount.DisplayName}", detail, LogSeverity.Success);
         var explicitStop = previous == MountLifecycle.Stopping && confirmed && !errors && !recovery;
         if (lifecycle == MountLifecycle.Stopped &&
             previous is MountLifecycle.Mounted or MountLifecycle.Degraded or MountLifecycle.Stopping or MountLifecycle.WaitingToRestart or MountLifecycle.WaitingForConnection &&
             (!observation.Attention.IsActive || explicitStop))
         {
-            AddLogEntry($"Stopped · {mount.DisplayName}", detail);
+            AddLogEntry($"Stopped {mount.DisplayName}", detail);
             if (explicitStop)
             {
                 observation.Attention.Reset();
@@ -79,14 +79,14 @@ public sealed partial class ShellViewModel
         }
         if (recovery && !observation.RecoveryReported)
         {
-            AddLogEntry($"Cache recovery · {mount.DisplayName}",
-                $"{location} · Cached uploads need attention. Open Transfers to review them.", severity: LogSeverity.Warning);
+            AddLogEntry($"Cache recovery ({mount.DisplayName})",
+                $"Cached uploads need attention ({location}). Open Transfers to review them.", severity: LogSeverity.Warning);
             observation.RecoveryReported = true;
         }
         else if (errors && !observation.UploadErrorReported && !recovery)
         {
-            AddLogEntry($"Upload error · {mount.DisplayName}",
-                $"{location} · Open Transfers for affected files and retry details.", severity: LogSeverity.Error);
+            AddLogEntry($"Upload error ({mount.DisplayName})",
+                $"Open Transfers for affected files and retry details ({location}).", severity: LogSeverity.Error);
             observation.UploadErrorReported = true;
         }
         observation.Lifecycle = lifecycle;
@@ -127,14 +127,14 @@ public sealed partial class ShellViewModel
 
         var title = lifecycle switch
         {
-            SyncLifecycle.Succeeded => $"Sync completed · {job.Name}",
-            SyncLifecycle.Failed => $"Sync failed · {job.Name}",
-            SyncLifecycle.Cancelled => $"Sync cancelled · {job.Name}",
+            SyncLifecycle.Succeeded => $"Sync completed ({job.Name})",
+            SyncLifecycle.Failed => $"Sync failed ({job.Name})",
+            SyncLifecycle.Cancelled => $"Sync cancelled ({job.Name})",
             _ => job.Name
         };
         var details = new List<string> { job.MountName };
         if (!string.IsNullOrWhiteSpace(status.Status))
-            details.Add(status.Status);
+            details.Add(DisplayFormatting.StatusText(status.Status));
         if (status.TransfersCompleted is > 0)
             details.Add($"{status.TransfersCompleted} file{(status.TransfersCompleted == 1 ? string.Empty : "s")}");
         else if (status.ChecksCompleted is > 0)
@@ -146,7 +146,7 @@ public sealed partial class ShellViewModel
 
         AddLogEntry(
             title,
-            string.Join(" · ", details),
+            string.Join(", ", details),
             lifecycle switch
             {
                 SyncLifecycle.Succeeded => LogSeverity.Success,

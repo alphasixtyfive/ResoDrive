@@ -1,4 +1,6 @@
+using System.Collections;
 using System.Diagnostics;
+using System.Reflection;
 using System.Security.Cryptography;
 using ResoDrive.Core.Contracts;
 using ResoDrive.Core.Domain;
@@ -60,6 +62,103 @@ public sealed class MountCacheArchiveTests : IDisposable
         await using var restarted = Coordinator();
         Assert.True((await restarted.ReconcileAsync([definition])).Succeeded);
         Assert.True(Assert.Single(restarted.GetSnapshots()).CacheArchiveAvailable);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task LegacyRecoveryWithIndependentLiveCachePreservesEveryFile(bool unknownCache, bool automatic)
+    {
+        var target = Definition();
+        var historic = target with { RemoteName = "earlier-varna" };
+        var healthy = Definition() with { DisplayName = "Working drive", RemoteName = "healthy", Target = new MountTarget.Drive('S') };
+        var healthyMetadata = Path.Combine(_paths.Cache, "vfsMeta", healthy.RemoteName);
+        var healthyData = Path.Combine(_paths.Cache, "vfs", healthy.RemoteName);
+        var unknown = Path.Combine(_paths.Cache, "vfs", "unassigned-file");
+        Directory.CreateDirectory(healthyMetadata);
+        Directory.CreateDirectory(healthyData);
+        await File.WriteAllTextAsync(Path.Combine(healthyMetadata, "pending"), """{"Dirty":true,"Size":7}""");
+        await File.WriteAllTextAsync(Path.Combine(healthyData, "pending"), "pending");
+        if (unknownCache) await File.WriteAllTextAsync(unknown, "unknown");
+        await File.WriteAllTextAsync(Rclone, "invalid executable fixture");
+        await File.WriteAllTextAsync(_paths.ConfigFile, "[remote]\ntype = webdav\nurl = https://localhost/dav\n");
+        using (var journal = new MountRecoveryStore(_paths))
+            await journal.RecordAsync(historic, null, CancellationToken.None);
+
+        await using var coordinator = new RcloneMountCoordinator(Rclone, _paths.ConfigFile, _paths, new EmptyInventory())
+        {
+            DirectConnectionProbeAllowed = _ => true,
+            ConnectionProbe = (_, _) => Task.FromResult(true)
+        };
+        Assert.True((await coordinator.ReconcileAsync([target, healthy])).Succeeded);
+        Assert.True(coordinator.GetSnapshots().Single(snapshot => snapshot.MountId == target.Id).CacheRecoverySuggested);
+        var journalStore = PrivateField<MountRecoveryStore>(coordinator, "_recovery");
+        await journalStore.RecordAsync(healthy, healthyMetadata, CancellationToken.None);
+
+        // The observed session is injected so no rclone process needs to run. Its
+        // actual live PID is used only as proof of liveness and is removed before
+        // disposing the coordinator, which would otherwise stop its sessions.
+        using var process = Process.GetCurrentProcess();
+        var sessions = PrivateField<IDictionary>(coordinator, "_sessions");
+        var sessionType = typeof(RcloneMountCoordinator).GetNestedType("Session", BindingFlags.NonPublic)!;
+        var controlType = typeof(RcloneMountCoordinator).GetNestedType("RcloneControl", BindingFlags.NonPublic)!;
+        var control = Activator.CreateInstance(controlType, "127.0.0.1:1", "fixture", "fixture");
+        var session = Activator.CreateInstance(sessionType, process, healthy, control)!;
+        sessionType.GetProperty("LastTransfers")!.SetValue(session,
+            new VfsTransferStatus(1, 0, 0, 7, false) { MetadataPath = healthyMetadata });
+        await PrivateField<MountOwnershipStore>(coordinator, "_ownership").UpsertAsync(
+            new(healthy.Id.Value, process.Id, process.StartTime.ToUniversalTime(), Rclone, "healthy:", "S:"), CancellationToken.None);
+        sessions.Add(healthy.Id, session);
+        try
+        {
+            var result = automatic ? await coordinator.StartAsync(target.Id) : await coordinator.RecoverCacheAndMountAsync(target.Id);
+            Assert.Equal("pending", await File.ReadAllTextAsync(Path.Combine(healthyData, "pending")));
+            Assert.Equal(healthyMetadata, journalStore.Find(healthy.Id)?.MetadataPath);
+            if (unknownCache)
+            {
+                Assert.Equal("mount.cache_identity_changed", result.Error?.Code);
+                Assert.Equal("earlier-varna:", journalStore.Find(target.Id)?.Source);
+                Assert.Equal("unknown", await File.ReadAllTextAsync(unknown));
+                Assert.False(Directory.Exists(Path.Combine(_paths.Cache, "retired-records")));
+            }
+            else
+            {
+                // The invalid fixture executable fails only after preflight passes.
+                Assert.Equal("mount.start_failed", result.Error?.Code);
+                Assert.Equal("remote:", journalStore.Find(target.Id)?.Source);
+                var preserved = Assert.Single(Directory.GetFiles(Path.Combine(_paths.Cache, "retired-records")));
+                Assert.Contains("earlier-varna:", await File.ReadAllTextAsync(preserved), StringComparison.Ordinal);
+                Assert.False(coordinator.GetSnapshots().Single(snapshot => snapshot.MountId == target.Id).CacheArchiveAvailable);
+            }
+        }
+        finally { sessions.Remove(healthy.Id); }
+    }
+
+    [Fact]
+    public async Task RecoverAndMountKeepsTheRecoveryOfferWhenTheOriginalProcessCannotBeVerified()
+    {
+        var definition = Definition();
+        Directory.CreateDirectory(Metadata);
+        using (var journal = new MountRecoveryStore(_paths))
+            await journal.RecordAsync(definition, Metadata, CancellationToken.None);
+        using var process = Process.GetCurrentProcess();
+        using (var ownership = new MountOwnershipStore(_paths))
+            await ownership.UpsertAsync(new(definition.Id.Value, process.Id, process.StartTime.ToUniversalTime(), Rclone,
+                "remote:", "R:"), CancellationToken.None);
+        await using var coordinator = Coordinator();
+        Assert.True((await coordinator.ReconcileAsync([definition])).Succeeded);
+        Assert.True(Assert.Single(coordinator.GetSnapshots()).CacheRecoverySuggested);
+
+        coordinator.MarkPending(definition.Id, stopping: false);
+        var recovery = await coordinator.RecoverCacheAndMountAsync(definition.Id);
+        Assert.Equal("cache.recovery_process_unavailable", recovery.Error?.Code);
+        coordinator.ReportOperationFailure(definition.Id, recovery.Error!.Message);
+
+        Assert.True(Assert.Single(coordinator.GetSnapshots()).CacheRecoverySuggested);
+        Assert.False(process.HasExited);
+        Assert.Equal(Metadata, PrivateField<MountRecoveryStore>(coordinator, "_recovery").Find(definition.Id)?.MetadataPath);
     }
 
     [Fact]
@@ -171,6 +270,9 @@ public sealed class MountCacheArchiveTests : IDisposable
     };
 
     private RcloneMountCoordinator Coordinator() => new(Rclone, _paths.ConfigFile, _paths, new EmptyInventory());
+
+    private static T PrivateField<T>(RcloneMountCoordinator coordinator, string name) =>
+        (T)typeof(RcloneMountCoordinator).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(coordinator)!;
 
     public void Dispose()
     {

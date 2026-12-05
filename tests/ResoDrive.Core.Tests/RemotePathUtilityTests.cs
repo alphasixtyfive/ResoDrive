@@ -29,8 +29,8 @@ public sealed class RemotePathUtilityTests
 
     [Theory]
     [InlineData("", "Archive")]
-    [InlineData("team/reports", "Archive · team/reports")]
-    [InlineData("/Fleet Reference", "Archive · /Fleet Reference")]
+    [InlineData("team/reports", "Archive (team/reports)")]
+    [InlineData("/Fleet Reference", "Archive (/Fleet Reference)")]
     public void Display_ShowsPathFromConnectionRoot(string path, string expected) =>
         Assert.Equal(expected, RemotePathUtility.Display("Archive", path));
 }

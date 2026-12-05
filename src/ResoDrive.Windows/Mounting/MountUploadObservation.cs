@@ -15,8 +15,8 @@ internal sealed record MountUploadObservation(VfsTransferStatus? Current, VfsTra
     // Losing contact with rclone must not clear an earlier warning about local work.
     public bool BlocksStop => Checking || Current is null || Current.NeedsAttention;
     public bool HasCacheError => CacheMetadataInvalid || (Current ?? LastKnown) is { Errors: > 0 } or { OutOfSpace: true };
-    public string Description => CacheMetadataInvalid ? "Cache metadata needs attention · Open details to back up and recheck" : Checking ? "Checking uploads · Close open documents and wait for confirmation" : Current?.Description ?? (LastKnown?.NeedsAttention == true
-        ? "Upload status unavailable · Last check: " + LastKnown.Description
+    public string Description => CacheMetadataInvalid ? "Cache metadata needs attention. Open details to back up and recheck" : Checking ? "Checking uploads. Close open documents and wait for confirmation" : Current?.Description ?? (LastKnown?.NeedsAttention == true
+        ? "Upload status unavailable. Last check: " + LastKnown.Description
         : "Upload status unavailable");
 }
 

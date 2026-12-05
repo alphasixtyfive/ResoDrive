@@ -16,7 +16,7 @@ internal static class LogWindowTests
         {
             var main = new MainWindow(); // Do not show it: no host or startup work.
             var model = (ShellViewModel)main.DataContext;
-            model.AddLogEntry("Upload error · A long drive name", "First line\nSecond line", LogSeverity.Error);
+            model.AddLogEntry("Upload error (A long drive name)", "First line\nSecond line", LogSeverity.Error);
             var entry = Assert.Single(model.Log);
             try
             {
@@ -28,7 +28,7 @@ internal static class LogWindowTests
                 Assert.Equal(TextWrapping.Wrap, message.TextWrapping);
                 Assert.Equal(TextTrimming.None, message.TextTrimming);
                 Assert.DoesNotContain(Descendants(content), element => element is Button);
-                var longEntry = new LogRow("Upload error · " + new string('W', 128),
+                var longEntry = new LogRow("Upload error (" + new string('W', 128) + ")",
                     string.Join("\n", Enumerable.Range(0, 100).Select(index => $"Detailed error line {index}")),
                     DateTimeOffset.Now, LogSeverity.Error);
                 var longContent = RenderEntry(list, longEntry, 300);
@@ -37,7 +37,7 @@ internal static class LogWindowTests
                 Assert.True(longMessage.ActualHeight > 240, "A tall event must remain readable by scrolling.");
                 Assert.True(longMessage.ActualWidth <= 160, "The event must wrap inside the narrow log column.");
                 for (var index = 0; index < 100; index++)
-                    model.AddLogEntry($"Mounted · Drive {index}", "Connected", LogSeverity.Success,
+                    model.AddLogEntry($"Mounted Drive {index}", "Connected", LogSeverity.Success,
                         DateTimeOffset.Now.AddMinutes(-index - 1));
                 model.AddLogEntry(longEntry.Title, longEntry.Detail, longEntry.Severity, DateTimeOffset.Now.AddMinutes(1));
                 var page = Assert.IsType<Grid>(main.FindName("LogPage"));

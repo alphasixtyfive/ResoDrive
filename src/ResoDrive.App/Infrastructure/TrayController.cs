@@ -78,19 +78,21 @@ internal sealed partial class TrayController : IDisposable
     }
 
     internal void UpdateStatus(int mountedCount, int runningSyncCount, long pendingUploads = 0, bool uploadWarning = false,
-        bool attentionStatusConfirmed = true, bool immediateAttention = false)
+        bool attentionStatusConfirmed = true, bool immediateAttention = false,
+        TrayActionResult? attentionResult = null, Action? onAttentionClick = null, bool showAttentionNow = false)
     {
         if (_disposed) return;
         if (!_dispatcher.CheckAccess())
         {
-            Dispatch(() => UpdateStatus(mountedCount, runningSyncCount, pendingUploads, uploadWarning, attentionStatusConfirmed, immediateAttention));
+            Dispatch(() => UpdateStatus(mountedCount, runningSyncCount, pendingUploads, uploadWarning,
+                attentionStatusConfirmed, immediateAttention, attentionResult, onAttentionClick, showAttentionNow));
             return;
         }
         var uploading = pendingUploads > 0;
         var transferring = uploading || runningSyncCount > 0;
         var uploadText = uploadWarning ? "uploads need attention"
             : uploading ? $"{pendingUploads} uploads pending" : "no uploads pending";
-        _notifyIcon.Text = Truncate($"{_productName}: {mountedCount} mounted, {runningSyncCount} syncing · {uploadText}", 127);
+        _notifyIcon.Text = Truncate($"{_productName}: {mountedCount} mounted, {runningSyncCount} syncing, {uploadText}", 127);
         if (transferring || uploadWarning)
         {
             _notifyIcon.Icon = uploadWarning ? _warningIcon : _uploadIcons[_animationFrame % _uploadIcons.Length];
@@ -102,9 +104,10 @@ internal sealed partial class TrayController : IDisposable
             _animation.Stop();
             _notifyIcon.Icon = _icon;
         }
-        if (_uploadAttention.Observe(uploadWarning, immediateAttention, attentionStatusConfirmed))
-            ShowResult(TrayActionResult.Warning("Transfers need attention",
-                "Open Transfers to review pending files. ResoDrive keeps checking and retries uploads automatically."), _showTransfers);
+        if (_uploadAttention.Observe(uploadWarning, immediateAttention, attentionStatusConfirmed) || showAttentionNow)
+            ShowResult(attentionResult ?? TrayActionResult.Warning("Transfers need attention",
+                "Open Transfers to review pending files. ResoDrive keeps checking and retries uploads automatically."),
+                onAttentionClick ?? _showTransfers);
     }
 
     internal void ShowMountResult(MountRow mount, TrayActionResult result) =>

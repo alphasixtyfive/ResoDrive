@@ -310,7 +310,7 @@ public sealed class UploadPresentationTests
         Assert.Contains(model.Transfers, file => file.Detail.Contains("upload error", StringComparison.Ordinal));
         Assert.DoesNotContain(model.Transfers, file => file.Name.Contains("retry.txt", StringComparison.Ordinal));
         Assert.Equal(6, UploadPresentation.PendingCount([row]));
-        Assert.Equal("↑ 6 queued · 1 upload error", row.UploadActivityText);
+        Assert.Equal("↑ 6 queued, 1 upload error", row.UploadActivityText);
     }
 
     [Theory]
@@ -340,7 +340,7 @@ public sealed class UploadPresentationTests
         var model = new TransfersViewModel();
         model.Update([row], false);
         Assert.Equal(2, model.Transfers.Count);
-        Assert.Contains(model.Transfers, file => file.Name.EndsWith("status", StringComparison.Ordinal));
+        Assert.Contains(model.Transfers, file => file.Name == $"status ({mount.DisplayName})");
         Assert.Contains(model.Transfers, file => file.Detail.Contains("Checking again automatically", StringComparison.Ordinal));
     }
 

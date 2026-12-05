@@ -66,14 +66,14 @@ public sealed class SyncRow : NotifyBase
     public string StatusPrimary => _statusPrimary;
     public string StatusSecondary => _statusSecondary;
     public string StatusLine => string.Join(
-        "  ·  ",
+        ", ",
         new[] { _statusPrimary, _statusSecondary }.Where(value => value.Length > 0));
     public System.Windows.Visibility StatusVisibility =>
         StatusLine.Length > 0
             ? System.Windows.Visibility.Visible
             : System.Windows.Visibility.Collapsed;
     public string DetailText => string.Join(
-        " · ",
+        ". ",
         new[] { ModeLabel, Route, StatusPrimary, StatusSecondary }.Where(value => value.Length > 0));
     public bool IsRunning => _lifecycle == SyncLifecycle.Running;
     public bool IsBusy => _lifecycle is SyncLifecycle.Queued or SyncLifecycle.Running;

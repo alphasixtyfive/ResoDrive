@@ -13,7 +13,7 @@ public sealed class CacheMetadataPresentationTests
     public void OfflineCacheActionAppearsOnlyForInactiveDrivesWithRecovery(string lifecycle, bool expected)
     {
         var id = Guid.NewGuid();
-        var row = new MountRow(new MountSettings { Id = id, DisplayName = "Disposable drive", RemoteName = "remote" },
+        var row = new MountRow(new MountSettings { Id = id, DisplayName = "Disposable drive", RemoteName = "remote", Enabled = false },
             new HostMountStatus(id, lifecycle, "Cache recovery required") { UploadRecoveryRequired = true });
         Assert.Equal(expected, row.CanArchiveOfflineCache);
         Assert.Equal(expected ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed, row.ErrorVisibility);
@@ -57,5 +57,64 @@ public sealed class CacheMetadataPresentationTests
         row.ApplyStatus(status with { CacheMetadataInvalid = true });
         Assert.Equal("Cache metadata needs attention", row.UploadActivityText);
         Assert.Equal(Visibility.Visible, row.ErrorVisibility);
+    }
+
+    [Theory]
+    [InlineData("Failed", true, true, true)]
+    [InlineData("Stopped", true, true, true)]
+    [InlineData("Degraded", true, true, true)]
+    [InlineData("Degraded", true, false, false)]
+    [InlineData("Starting", true, true, false)]
+    [InlineData("Mounted", true, true, false)]
+    [InlineData("Failed", false, true, false)]
+    [InlineData("Failed", true, false, false)]
+    public void MountRecoveryPromptRequiresAnEnabledDriveInAnActionableStateAndAHostOffer(
+        string lifecycle, bool enabled, bool suggested, bool expected)
+    {
+        var id = Guid.NewGuid();
+        var row = new MountRow(new MountSettings { Id = id, DisplayName = "Disposable drive", RemoteName = "remote", Enabled = enabled },
+            new HostMountStatus(id, lifecycle, "Cache needs attention")
+            {
+                UploadRecoveryRequired = lifecycle != "Degraded",
+                CacheRecoverySuggested = suggested
+            });
+
+        Assert.Equal(expected, row.CanRecoverCacheAndMount);
+        if (expected)
+        {
+            Assert.Equal("Recover", row.ActionText);
+            Assert.Equal(Visibility.Visible, row.ErrorVisibility);
+            Assert.Equal("Cache needs attention", row.ErrorDetail);
+        }
+        row.MarkHostUnavailable();
+        Assert.False(row.CanRecoverCacheAndMount);
+    }
+
+    [Fact]
+    public void DismissedPromptStaysDismissedDuringRetriesAndIncompleteObservations()
+    {
+        var id = Guid.NewGuid();
+        var history = new CacheRecoveryPromptHistory();
+        Assert.True(history.TryMarkNotification(id));
+        Assert.False(history.TryMarkNotification(id));
+        history.MarkOffered(id);
+        var failed = new HostMountStatus(id, "Failed", "Cache needs attention")
+        {
+            UploadRecoveryRequired = true,
+            CacheRecoverySuggested = true
+        };
+        var mounted = new HostMountStatus(id, "Mounted", "Mounted");
+
+        history.Observe(new HostResponse(true, Mounts: [failed]));
+        history.Observe(new HostResponse(true, Mounts: [mounted with { Lifecycle = "Starting" }]));
+        history.Observe(new HostResponse(true, Mounts: [mounted with { UploadStatusChecking = true }]));
+        history.Observe(new HostResponse(true, Mounts: [], MountStatusTruncated: true));
+        history.Observe(new HostResponse(false, Mounts: [mounted]));
+        Assert.True(history.HasOffered(id));
+        Assert.False(history.TryMarkNotification(id));
+
+        history.Observe(new HostResponse(true, Mounts: [mounted]));
+        Assert.False(history.HasOffered(id));
+        Assert.True(history.TryMarkNotification(id));
     }
 }

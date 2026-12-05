@@ -14,7 +14,7 @@ public sealed record LogRow(
 {
     public string Time => OccurredAt.LocalDateTime.ToString("dd MMM HH:mm:ss", CultureInfo.CurrentCulture);
     public string FullTime => OccurredAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss zzz", CultureInfo.InvariantCulture);
-    public string AccessibleName => $"{FullTime} · {Severity} · {Title} · {Detail}";
+    public string AccessibleName => DisplayFormatting.JoinSentences($"{FullTime}, {Severity}, {Title}", Detail);
     public MediaBrush Brush => Severity switch
     {
         LogSeverity.Error => StatusPalette.Error,

@@ -26,7 +26,7 @@ public sealed class SyncRowRouteTests
 
         var row = new SyncRow(mount, job, null);
 
-        Assert.Equal("Unimor · /Fleet Reference  →  C:\\Reference", row.Route);
+        Assert.Equal("Unimor (/Fleet Reference)  →  C:\\Reference", row.Route);
         Assert.Equal("Unimor Armeria", row.MountName);
     }
 }

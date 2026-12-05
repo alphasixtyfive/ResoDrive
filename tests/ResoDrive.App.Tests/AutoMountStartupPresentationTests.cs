@@ -37,7 +37,7 @@ public sealed class AutoMountStartupPresentationTests
             new HostMountStatus(manual.Id, "Stopped", "Not mounted")]);
         Assert.Equal("Unmount", autoRow.ActionText);
         Assert.True(autoRow.CanAct);
-        Assert.Equal("2 drives · 1 mounted", model.MountSummary);
+        Assert.Equal("2 drives, 1 mounted", model.MountSummary);
     }
 
     [Fact]

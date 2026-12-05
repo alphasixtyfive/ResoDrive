@@ -1,9 +1,11 @@
-Drives with independent cache folders can mount while another drive needs recovery. ResoDrive clears stale recovery records when it verifies that the affected cache has no files left to upload.
+ResoDrive can recover a drive left behind by a previous session. It verifies the original process and checks for pending uploads before asking that session to close. Other drives stay connected.
 
-When ResoDrive can safely identify a damaged cache entry or a cache from an earlier drive configuration, it saves the affected files for review and continues mounting. The drive’s details show where to find the saved files.
+ResoDrive also clears an older record with a missing cache location when it can account for the cached files and verify that the affected drive has nothing left to upload.
 
-Update from Settings, or download **ResoDrive-Setup.exe** below. A portable ZIP is also available.
+When recovery needs your confirmation, choose **Recover and mount** in the prompt. ResoDrive checks the cache and retries the mount for you. Any files it sets aside stay on this PC, and their pending uploads pause.
 
-If a cache warning blocks the in-app update, exit ResoDrive from the tray and choose **Exit anyway** if prompted. Then run **ResoDrive-Setup.exe**. The cached files will be available for recovery after installation.
+Update from Settings or download the **Setup installer** below. A portable ZIP is also available.
+
+If a cache warning blocks the update in Settings, exit ResoDrive from the tray and choose **Exit anyway** if prompted. Then run the **Setup installer**. The cached files will be available for recovery after installation.
 
 This release is unsigned. Windows App Control may still require your organization’s approval.

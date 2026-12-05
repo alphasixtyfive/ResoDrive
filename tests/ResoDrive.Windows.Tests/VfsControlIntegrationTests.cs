@@ -65,6 +65,7 @@ public sealed class VfsControlIntegrationTests
 
             Assert.False(status.NeedsAttention);
             Assert.Equal(cacheMode != "off", status.UsesDiskCache);
+            Assert.Equal(process.Id, await VfsStatusReader.ReadProcessIdAsync(endpoint, "fixture", password, deadline.Token));
             if (recoverMetadata)
             {
                 using var handler = new System.Net.Http.SocketsHttpHandler { UseProxy = false };

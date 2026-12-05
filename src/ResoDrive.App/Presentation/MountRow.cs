@@ -73,7 +73,7 @@ public sealed class MountRow : NotifyBase
             : $"{DriveDisplay}  {ConnectionTypeDisplay}"
         : string.IsNullOrWhiteSpace(Settings.ConnectionType)
             ? $"{DriveDisplay}  {ConnectionHostDisplay}"
-            : $"{DriveDisplay}  {ConnectionHostDisplay}  ·  {ConnectionTypeDisplay}";
+            : $"{DriveDisplay}  {ConnectionHostDisplay} ({ConnectionTypeDisplay})";
     public bool IsMounted => _lifecycle == MountLifecycle.Mounted;
     public bool IsWaitingForConnection => !_hostUnavailable && _lifecycle == MountLifecycle.WaitingForConnection;
     public bool IsTransient =>
@@ -91,9 +91,12 @@ public sealed class MountRow : NotifyBase
     public bool CanArchiveOfflineCache => !_hostUnavailable &&
         _lifecycle is MountLifecycle.Stopped or MountLifecycle.Failed &&
         UploadStatus?.UploadRecoveryRequired == true;
+    public bool CanRecoverCacheAndMount => Enabled && !_hostUnavailable &&
+        _lifecycle is MountLifecycle.Stopped or MountLifecycle.Failed or MountLifecycle.Degraded &&
+        UploadStatus?.CacheRecoverySuggested == true;
     public bool CacheArchiveAvailable => UploadStatus?.CacheArchiveAvailable == true;
     public System.Windows.Visibility ErrorVisibility =>
-        CanArchiveOfflineCache || CacheArchiveAvailable ||
+        CanRecoverCacheAndMount || (!Enabled && CanArchiveOfflineCache) || CacheArchiveAvailable ||
         ((_lifecycle == MountLifecycle.Failed || UploadStatus?.CacheMetadataInvalid == true) && _errorDetail.Length > 0)
             ? System.Windows.Visibility.Visible
             : System.Windows.Visibility.Collapsed;
@@ -115,7 +118,7 @@ public sealed class MountRow : NotifyBase
             _ => StatusPalette.Disabled,
         };
     public string ActionText =>
-        !Enabled && !ShouldStop
+        CanRecoverCacheAndMount ? "Recover" : !Enabled && !ShouldStop
             ? "Disabled"
             : !_hasStatus
                 ? _hostUnavailable ? "Retry" : IsAutomaticMount ? "Starting…" : "Waiting…"
@@ -129,7 +132,7 @@ public sealed class MountRow : NotifyBase
                 _ => "Mount",
             };
     public string ActionGlyph =>
-        !Enabled && !ShouldStop
+        CanRecoverCacheAndMount ? "\uE72C" : !Enabled && !ShouldStop
             ? "\uE711" // Cancel
             : !_hasStatus
                 ? _hostUnavailable ? "\uE72C" : "\uE71A" // Refresh or pending
@@ -146,7 +149,7 @@ public sealed class MountRow : NotifyBase
         NeedsHostRecovery ||
         (_hasStatus && _hasRecognizedStatus && (Enabled || ShouldStop) &&
             _lifecycle is not MountLifecycle.Starting and not MountLifecycle.Stopping);
-    public string DetailText => $"{(StatusLine.Length > 0 ? StatusLine : StatusText)}  ·  {LocationDisplay}  ·  {Source}";
+    public string DetailText => JoinStatus(JoinStatus(StatusLine.Length > 0 ? StatusLine : StatusText, LocationDisplay), Source);
     public string OptionsAccessibleName => $"Open settings for {Name}";
     public string OpenAccessibleName => $"Open {Name} ({DriveDisplay}) in File Explorer";
     public string ActionAccessibleName => $"{ActionText} {Name}";
@@ -170,7 +173,7 @@ public sealed class MountRow : NotifyBase
         var nextLifecycle = recognized ? lifecycle : MountLifecycle.Stopped;
         var previousLifecycle = _lifecycle;
         _lifecycle = nextLifecycle;
-        var detail = status is null ? string.Empty : RcloneErrorMessage.Clean(status.Status);
+        var detail = status is null ? string.Empty : DisplayFormatting.StatusText(RcloneErrorMessage.Clean(status.Status));
         var nextStatus =
             !Enabled && !ShouldStop
                 ? "Disabled. Enable it in drive settings."
@@ -181,7 +184,7 @@ public sealed class MountRow : NotifyBase
                         : "Unknown mount state";
         var nextErrorDetail = status?.CacheMetadataInvalid == true
             ? "ResoDrive could not read part of this drive's cache. Back up and recheck compares the cached file with the server before asking rclone to refresh it. Files that differ are preserved for manual recovery."
-            : nextLifecycle == MountLifecycle.Failed ? detail : string.Empty;
+            : nextLifecycle == MountLifecycle.Failed || status?.CacheRecoverySuggested == true ? detail : string.Empty;
         if (!uploadChanged && hadStatus == _hasStatus && hostWasUnavailable == _hostUnavailable &&
             previousLifecycle == nextLifecycle && _status == nextStatus &&
             _errorDetail == nextErrorDetail)
@@ -212,6 +215,7 @@ public sealed class MountRow : NotifyBase
             previous.UploadStatusChecking == current.UploadStatusChecking &&
             previous.CacheMetadataInvalid == current.CacheMetadataInvalid &&
             previous.CacheArchiveAvailable == current.CacheArchiveAvailable &&
+            previous.CacheRecoverySuggested == current.CacheRecoverySuggested &&
             previous.UploadRecoveryRequired == current.UploadRecoveryRequired &&
             previous.UploadDetailsTruncated == current.UploadDetailsTruncated &&
             (ReferenceEquals(previous.Uploads, current.Uploads) ||
@@ -251,6 +255,7 @@ public sealed class MountRow : NotifyBase
         Changed(nameof(StatusVisibility));
         Changed(nameof(ErrorDetail));
         Changed(nameof(CanArchiveOfflineCache));
+        Changed(nameof(CanRecoverCacheAndMount));
         Changed(nameof(CacheArchiveAvailable));
         Changed(nameof(ErrorVisibility));
         Changed(nameof(DetailText));
@@ -298,7 +303,8 @@ public sealed class MountRow : NotifyBase
             return (JoinStatus("Waiting for connection", UploadAttentionText), HasUploadWarning ? StatusPalette.Warning : StatusPalette.Muted);
         if (_lifecycle == MountLifecycle.Degraded)
         {
-            var reason = StatusText.Split('·', 2)[0].Trim();
+            var separator = StatusText.IndexOf(". ", StringComparison.Ordinal);
+            var reason = (separator < 0 ? StatusText : StatusText[..separator]).Trim();
             if (reason.Contains("Checking", StringComparison.OrdinalIgnoreCase))
                 reason = HasPendingUploads ? UploadAttentionText : "Uploads could not be verified";
             else if (reason.Length == 0 || reason == "Recovered drive")
@@ -321,6 +327,5 @@ public sealed class MountRow : NotifyBase
     }
 
     private static string JoinStatus(string primary, string secondary) =>
-        secondary.Length == 0 || primary == secondary ? primary
-            : primary.Length == 0 ? secondary : $"{primary} · {secondary}";
+        primary == secondary ? primary : DisplayFormatting.JoinSentences(primary, secondary);
 }

@@ -15,6 +15,52 @@ public sealed class InstallerProcessIsolationGroup
 [Collection(InstallerProcessIsolationGroup.Name)]
 public sealed partial class InstallerProcessInspectionTests
 {
+    [Theory]
+    [InlineData(0x1000u, true)] // Query limited information without module, wait, or termination access.
+    [InlineData(0x20000u, false)] // Read control without process identity access.
+    public async Task MountOwnershipVerifiesExactIdentityWithLimitedRightsAndKeepsUnreadableProcessesProtected(
+        uint access, bool canVerify)
+    {
+        using var fixture = new Fixture();
+        using var rclone = fixture.StartProcess("rclone.exe");
+        var owned = new OwnedMount(Guid.NewGuid(), rclone.Id, rclone.StartTime.ToUniversalTime(),
+            Path.Combine(fixture.Data, "rclone.exe"), "remote:", "R:");
+        using var identity = WindowsIdentity.GetCurrent();
+        SetProcessAccess(rclone, identity.User!.Value, access);
+        using var reader = CreateReaderWithoutDebugPrivilege();
+        try
+        {
+            WindowsIdentity.RunImpersonated(reader, () =>
+            {
+                using var modules = OpenProcess(0x0410, false, rclone.Id);
+                Assert.True(modules.IsInvalid);
+                Assert.Equal(5, Marshal.GetLastPInvokeError());
+
+                Assert.Equal(canVerify, MountOwnershipStore.IsVerifiedRunning(owned));
+                Assert.False(MountOwnershipStore.IsVerifiedRunning(owned with { ExecutablePath = owned.ExecutablePath + ".old" }));
+                var uncertainStart = owned with { StartTimeUtc = owned.StartTimeUtc.AddTicks(-1) };
+                Assert.False(MountOwnershipStore.IsVerifiedRunning(uncertainStart));
+                Assert.False(MountOwnershipStore.IsDefinitelyGone(uncertainStart));
+                Assert.Null(MountOwnershipStore.TryOpenVerified(owned));
+                Assert.False(MountOwnershipStore.IsDefinitelyGone(owned));
+                Assert.Equal(canVerify, MountOwnershipStore.IsDefinitelyGone(owned with { StartTimeUtc = owned.StartTimeUtc.AddMinutes(-1) }));
+            });
+            Assert.False(rclone.HasExited);
+        }
+        finally
+        {
+            await rclone.StandardInput.WriteLineAsync("exit");
+            await rclone.StandardInput.FlushAsync();
+            await rclone.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            // The managed wait can observe the exit code before the kernel
+            // process is signaled. Finish natural cleanup before fixture disposal.
+            Assert.Equal(0u, WaitForSingleObject(rclone.SafeHandle, 5000));
+        }
+        // A denied query can remain ambiguous while another handle pins an
+        // exited process. Positive exit proof is required only in the queryable case.
+        if (canVerify) Assert.True(MountOwnershipStore.IsDefinitelyGone(owned));
+    }
+
     [Fact]
     public async Task QueryableUnrelatedProcessWithoutSynchronizationRightsDoesNotBlockMigration()
     {

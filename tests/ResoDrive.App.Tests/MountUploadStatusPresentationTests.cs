@@ -37,7 +37,7 @@ public sealed class MountUploadStatusPresentationTests
 
         row.ApplyStatus(status with { UploadsQueued = 2, UploadsInProgress = 1 });
 
-        Assert.Equal("↑ 1 uploading · 2 queued", row.UploadActivityText);
+        Assert.Equal("↑ 1 uploading, 2 queued", row.UploadActivityText);
     }
 
     [Fact]

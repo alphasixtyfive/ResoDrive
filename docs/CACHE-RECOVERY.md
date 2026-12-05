@@ -43,6 +43,12 @@ rechecking cannot finish, preserve both copies for manual comparison/recovery.
 ResoDrive retires stale recovery records after checking both the affected cache's
 files and metadata. A cached file with no matching metadata still needs recovery.
 
+Older records can lack a physical cache location. ResoDrive can retire one of
+these records when it verifies that the new drive's scope is empty and all other
+cached files are still tracked by verified sessions with their own recovery
+records. The old record is retained locally for troubleshooting. This check
+keeps the other drives connected and leaves their caches in place.
+
 Before mounting, ResoDrive can set aside damaged cache files or a cache belonging
 to an earlier drive configuration when it can verify the cache's location and
 exclusive use. It keeps the affected data and metadata in the local cache archive
@@ -51,8 +57,15 @@ archive won't upload automatically. Managed archives remain within Nextcloud
 wipe coverage.
 
 When valid metadata shows files waiting to upload to an earlier configuration,
-ResoDrive asks before setting those files aside. Restoring the original drive
-configuration remains an option for resuming those uploads.
+ResoDrive offers **Recover and mount** from the drive screen or the tray. Confirm
+to set the affected files aside and retry the mount as one operation. Restoring
+the original drive configuration remains an option for resuming those uploads.
+
+When an earlier rclone session still owns the affected drive, the same prompt
+lets ResoDrive check the original process and its authenticated local control
+channel. It requests a graceful exit only after verifying the original cache
+location and finding no pending uploads. It waits for the process to exit and
+checks the cache again before retrying the mount.
 
 If a process may still use the cache, or the cache overlaps another drive's files,
 recovery keeps the files in place. Drives that use independent cache folders and

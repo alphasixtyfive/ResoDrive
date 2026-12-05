@@ -47,7 +47,7 @@ internal static class UploadPresentation
         var queued = ObservedCount(status, MountUploadState.Queued, status.UploadsQueued);
         var dirty = ObservedCount(status, MountUploadState.WaitingForClose, status.UploadsDirty);
         var errors = Errors(status);
-        return string.Join(" · ", new[]
+        return string.Join(", ", new[]
         {
             uploading > 0 ? $"{uploading} uploading" : null,
             queued > 0 ? $"{queued} queued" : null,
@@ -73,7 +73,7 @@ internal static class UploadPresentation
             : bytes is > 0 ? DisplayFormatting.Bytes(bytes.Value) : string.Empty;
         if (speed is not > 0) return amount;
         var rate = $"{DisplayFormatting.Bytes(speed.Value)}/s";
-        return amount.Length > 0 ? $"{amount} · {rate}" : rate;
+        return amount.Length > 0 ? $"{amount}, {rate}" : rate;
     }
 
     internal static string FileState(MountUploadFile file) => file.State switch

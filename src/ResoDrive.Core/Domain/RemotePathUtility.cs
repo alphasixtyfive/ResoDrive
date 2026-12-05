@@ -42,7 +42,7 @@ public static class RemotePathUtility
         var normalized = Normalize(path);
         return normalized.Length == 0
             ? name
-            : $"{name} · {normalized}";
+            : $"{name} ({normalized})";
     }
 
     private static bool IsUnsafeCharacter(char value) =>

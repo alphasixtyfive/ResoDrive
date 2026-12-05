@@ -221,7 +221,7 @@
             <ColumnDefinition Width="Auto" />
           </Grid.ColumnDefinitions>
           <TextBlock Text="&#xE783;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Foreground="{StaticResource WarningBrush}" Margin="0,0,9,0" VerticalAlignment="Center" />
-          <TextBlock x:Name="HostRecoveryText" Grid.Column="1" Text="Connection interrupted · Reconnecting…" TextWrapping="Wrap" VerticalAlignment="Center" AutomationProperties.LiveSetting="Assertive" />
+          <TextBlock x:Name="HostRecoveryText" Grid.Column="1" Text="Connection interrupted. Reconnecting…" TextWrapping="Wrap" VerticalAlignment="Center" AutomationProperties.LiveSetting="Assertive" />
           <Button x:Name="HostRetryButton" Grid.Column="2" Style="{StaticResource ButtonStyle}" Content="Retry" Margin="12,0,0,0" Visibility="Collapsed" Click="RetryHost_Click" AutomationProperties.Name="Retry background host connection" />
         </Grid>
       </Border>
@@ -288,7 +288,7 @@
                     <ColumnDefinition Width="Auto" />
                   </Grid.ColumnDefinitions>
                   <Button x:Name="DriveOrderHandle" Grid.Column="1" Style="{StaticResource DriveOrderGrip}"
-                    ToolTip="Drag to reorder, or click to move · Alt+↑ / Alt+↓"
+                    ToolTip="Drag to reorder or click to move (Alt+↑ or Alt+↓)"
                     AutomationProperties.Name="{Binding Name, Mode=OneWay, StringFormat='Reorder {0}'}" AutomationProperties.HelpText="Drag this handle, or use Alt+Up and Alt+Down to change the drive order."
                     PreviewMouseLeftButtonDown="DriveOrder_MouseDown" PreviewMouseMove="DriveOrder_MouseMove"
                     PreviewMouseLeftButtonUp="DriveOrder_MouseUp" LostMouseCapture="DriveOrder_LostMouseCapture"

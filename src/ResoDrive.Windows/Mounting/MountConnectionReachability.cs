@@ -4,13 +4,15 @@ namespace ResoDrive.Windows;
 
 internal sealed record MountConnectionEndpoint(string Host, int Port)
 {
+    internal bool IsDirectWebDav { get; init; }
+
     internal static MountConnectionEndpoint? FromMetadata(RcloneConnectionMetadata? metadata)
     {
         if (metadata?.Type is not ("WebDAV" or "SFTP") || metadata.UsesCustomTransport ||
             !Uri.TryCreate(metadata.Address, UriKind.Absolute, out var address) ||
             address.Port is <= 0 or > 65535 || address.HostNameType == UriHostNameType.Unknown)
             return null;
-        return new(address.IdnHost, address.Port);
+        return new(address.IdnHost, address.Port) { IsDirectWebDav = metadata.Type == "WebDAV" };
     }
 }
 
