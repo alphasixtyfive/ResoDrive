@@ -49,6 +49,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
         _rclonePath = Path.GetFullPath(rclonePath);
         _configPath = Path.GetFullPath(configPath);
         _paths = paths ?? throw new ArgumentNullException(nameof(paths));
+        _cacheAccountData = new(paths);
         _inventory = targetInventory ?? throw new ArgumentNullException(nameof(targetInventory));
         _clientUserAgent = string.IsNullOrWhiteSpace(clientUserAgent)
             ? throw new ArgumentException("A client User-Agent is required.", nameof(clientUserAgent))
@@ -73,7 +74,12 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
 
     public event EventHandler? UploadStatusInvalidated;
 
-    public IReadOnlyList<MountSnapshot> GetSnapshots() => _snapshots.Values.OrderBy(x => x.MountId.Value).ToArray();
+    public IReadOnlyList<MountSnapshot> GetSnapshots() => _snapshots.Values.OrderBy(x => x.MountId.Value)
+        .Select(snapshot => snapshot with
+        {
+            CacheArchiveAvailable = _cacheArchives.GetOrAdd(snapshot.MountId,
+                id => Directory.Exists(CacheArchiveDirectory(_paths, id.Value)))
+        }).ToArray();
 
     public void SetClientUserAgent(string value)
     {
@@ -81,7 +87,11 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
         Volatile.Write(ref _clientUserAgent, value);
     }
 
-    public async Task<OperationResult> ReconcileAsync(IReadOnlyList<MountDefinition> definitions, CancellationToken cancellationToken = default)
+    public Task<OperationResult> ReconcileAsync(IReadOnlyList<MountDefinition> definitions, CancellationToken cancellationToken = default) =>
+        ReconcileAsync(definitions, queueRecovery: null, cancellationToken);
+
+    public async Task<OperationResult> ReconcileAsync(IReadOnlyList<MountDefinition> definitions,
+        Action<MountId, Func<CancellationToken, Task<OperationResult>>>? queueRecovery, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(definitions);
         var validation = new MountDefinitionValidator().ValidateCatalog(definitions);
@@ -135,7 +145,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
                 await RecoverOwnedProcessesAsync(incoming, cancellationToken).ConfigureAwait(false);
                 _initialOwnershipScanCompleted = true;
             }
-            await ResumePendingCacheRecoveryAsync(incoming, cancellationToken).ConfigureAwait(false);
+            await ResumePendingCacheRecoveryAsync(incoming, queueRecovery, cancellationToken).ConfigureAwait(false);
             return Result.Success();
         }
         catch (Exception exception) when (Expected(exception))
@@ -354,25 +364,36 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
             }
             var target = Target(definition.Target);
             var configFingerprint = await ConfigFingerprintAsync(definition, cancellationToken).ConfigureAwait(false);
-            if (!_unverifiedOwnedWork.IsEmpty)
-                return Result.Failure("mount.recovery_unknown", "A surviving drive cannot be verified. Preserve its cache and restore its original configuration.", true);
+            if (HasUnverifiedMountConflict(definition))
+                return Result.Failure("mount.recovery_unknown", "A surviving process may still be using this drive or its cache. Restore its original configuration before reconnecting.", true);
+            CacheArchivePlan? archive = null;
             if (_recovery.Find(mountId) is { } recovery &&
                 (!MountRecoveryStore.Matches(recovery, definition) ||
                     recovery.ConfigFingerprint is not null && recovery.ConfigFingerprint != configFingerprint))
             {
-                if (!await RecoveryCacheIsCleanAsync(recovery, cancellationToken).ConfigureAwait(false))
-                    return Fail(definition, "mount.cache_identity_changed", "Pending cache belongs to an earlier drive configuration. Restore that configuration before reconnecting.");
-                await _recovery.RemoveAsync(mountId, cancellationToken).ConfigureAwait(false);
+                if (await RecoveryCacheIsCleanAsync(recovery, cancellationToken).ConfigureAwait(false))
+                    await _recovery.RemoveAsync(mountId, cancellationToken).ConfigureAwait(false);
+                else
+                {
+                    try { archive = PlanCacheArchive(definition, recovery, wholeCache: true, cancellationToken); }
+                    catch (Exception exception) when (Expected(exception))
+                    { return Fail(definition, "mount.cache_identity_changed", CacheIdentityChangedStatus); }
+                    if (archive is null)
+                        return Fail(definition, "mount.cache_identity_changed", CacheIdentityChangedStatus);
+                }
             }
             // An unavailable endpoint releases this drive's operation/queue slot
             // after one bounded probe. Never hold the cross-drive launch gate while
             // waiting for a VPN/private network; unrelated drives can start.
             if (!await CanAttemptConnectionAsync(definition, intent, connectionGeneration, expectedWait, cancellationToken).ConfigureAwait(false))
                 return Result.Success();
+            if (archive is null && _recovery.Find(mountId) is { } currentRecovery &&
+                currentRecovery.ConfigFingerprint == configFingerprint)
+                archive = PlanCacheArchive(definition, currentRecovery, wholeCache: false, cancellationToken);
             await _launchGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             launchReserved = true;
-            if (!_unverifiedOwnedWork.IsEmpty)
-                return Result.Failure("mount.recovery_unknown", "A surviving drive cannot be verified. Preserve its cache and restore its original configuration.", true);
+            if (HasUnverifiedMountConflict(definition))
+                return Result.Failure("mount.recovery_unknown", "A surviving process may still be using this drive or its cache. Restore its original configuration before reconnecting.", true);
             if (_sessions.Values.Any(session => Target(session.Definition.Target).Equals(target, StringComparison.OrdinalIgnoreCase)))
             {
                 return Fail(definition, "mount.target_reserved", $"Target {target} is already reserved by ResoDrive.");
@@ -389,6 +410,9 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
                 return Fail(definition, "mount.target_in_use", $"Drive {drive.Letter}: is already in use.");
             }
 
+            if (!ConnectionRequestIsCurrent(mountId, connectionGeneration)) return Result.Success();
+            if (archive is not null)
+                await ArchivePlanAsync(definition, archive, cancellationToken).ConfigureAwait(false);
             await _recovery.RecordAsync(definition, _recovery.Find(mountId)?.MetadataPath, cancellationToken, configFingerprint).ConfigureAwait(false);
             // Reconnect settings can change while inventory and journal I/O await.
             // Check the current policy again immediately before launching rclone.
@@ -710,11 +734,66 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
         }
     }
 
-    internal static bool CacheScopesOverlap(MountDefinition first, MountDefinition second)
+    private bool HasUnverifiedMountConflict(MountDefinition definition)
     {
-        if (!first.RemoteName.Equals(second.RemoteName, StringComparison.OrdinalIgnoreCase)) return false;
-        var left = RemotePathUtility.Normalize(first.RemotePath).Trim('/');
-        var right = RemotePathUtility.Normalize(second.RemotePath).Trim('/');
+        var target = Target(definition.Target);
+        return _unverifiedOwnedWork.Values.Any(owned =>
+            owned.MountId == definition.Id.Value ||
+            MountTargetMayOverlap(owned.Target, target) ||
+            CacheSourceMayOverlap(owned.Source, definition) ||
+            RecordedCacheMayOverlap(owned, definition));
+    }
+
+    private bool RecordedCacheMayOverlap(OwnedMount owned, MountDefinition definition)
+    {
+        if (_recovery.Find(new MountId(owned.MountId))?.MetadataPath is not { } ownedMetadata)
+            return false;
+        var metadataRoot = Path.Combine(_paths.Cache, "vfsMeta");
+        try
+        {
+            var existing = Path.GetRelativePath(metadataRoot, DirtyCacheReader.ValidatePath(ownedMetadata, _paths.Cache))
+                .Replace('\\', '/');
+            var requested = $"{definition.RemoteName}/{definition.RemotePath.TrimStart('/')}";
+            if (CachePathsOverlap(existing, requested)) return true;
+            if (_recovery.Find(definition.Id)?.MetadataPath is not { } requestedMetadata) return false;
+            var recorded = Path.GetRelativePath(metadataRoot, DirtyCacheReader.ValidatePath(requestedMetadata, _paths.Cache))
+                .Replace('\\', '/');
+            return CachePathsOverlap(existing, recorded);
+        }
+        catch (Exception exception) when (Expected(exception)) { return true; }
+    }
+
+    private static bool MountTargetMayOverlap(string ownedTarget, string target)
+    {
+        if (ownedTarget.Length == 2 && char.IsAsciiLetter(ownedTarget[0]) && ownedTarget[1] == ':')
+            return ownedTarget.Equals(target, StringComparison.OrdinalIgnoreCase);
+        return !Path.IsPathFullyQualified(ownedTarget) ||
+            ownedTarget.StartsWith(target + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+            ownedTarget.StartsWith(target + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool CacheSourceMayOverlap(string source, MountDefinition definition)
+    {
+        var separator = source.IndexOf(':');
+        // Only a known rclone remote and well-formed path can prove disjointness.
+        if (separator <= 0 || separator == 1 && char.IsAsciiLetter(source[0])) return true;
+        var remoteName = source[..separator];
+        var remotePath = source[(separator + 1)..];
+        if (remoteName != remoteName.Trim() || remoteName.IndexOfAny(['[', ']', ',', '/', '\\']) >= 0 ||
+            remoteName.Any(char.IsControl) || !RemotePathUtility.IsWellFormed(remotePath))
+            return true;
+        return remoteName.Equals(definition.RemoteName, StringComparison.OrdinalIgnoreCase) &&
+            CachePathsOverlap(remotePath, definition.RemotePath);
+    }
+
+    internal static bool CacheScopesOverlap(MountDefinition first, MountDefinition second) =>
+        first.RemoteName.Equals(second.RemoteName, StringComparison.OrdinalIgnoreCase) &&
+        CachePathsOverlap(first.RemotePath, second.RemotePath);
+
+    private static bool CachePathsOverlap(string first, string second)
+    {
+        var left = RemotePathUtility.Normalize(first).Trim('/');
+        var right = RemotePathUtility.Normalize(second).Trim('/');
         return left.Length == 0 || right.Length == 0 || left.Equals(right, StringComparison.OrdinalIgnoreCase) ||
             left.StartsWith(right + "/", StringComparison.OrdinalIgnoreCase) ||
             right.StartsWith(left + "/", StringComparison.OrdinalIgnoreCase);

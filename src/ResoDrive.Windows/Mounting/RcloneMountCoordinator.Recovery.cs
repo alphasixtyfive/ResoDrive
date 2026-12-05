@@ -5,6 +5,10 @@ namespace ResoDrive.Windows;
 
 public sealed partial class RcloneMountCoordinator
 {
+    private const string EarlierDriveRecoveryStatus = "A surviving drive belongs to an earlier configuration. Restore that configuration and preserve its cache.";
+    private const string UnverifiedDriveRecoveryStatus = "A surviving drive cannot be verified. Preserve its cache and restart ResoDrive with its original permissions.";
+    private const string CacheIdentityChangedStatus = "Pending cache belongs to an earlier drive configuration. Restore that configuration before reconnecting.";
+
     public static async Task<OperationResult> CheckOfflineRecoveryAsync(ApplicationPaths paths, CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(paths);
@@ -20,25 +24,6 @@ public sealed partial class RcloneMountCoordinator
             var data = Path.Combine(paths.Cache, "vfs");
             ManagedDataPath.ValidateAncestors(metadata);
             ManagedDataPath.ValidateAncestors(data);
-            var unknownCache = false;
-            if (Directory.Exists(data))
-            {
-                var directories = new Stack<string>();
-                directories.Push(data);
-                var inspected = 0;
-                while (directories.TryPop(out var directory))
-                {
-                    foreach (var entry in Directory.EnumerateFileSystemEntries(directory))
-                    {
-                        inspectionToken.ThrowIfCancellationRequested();
-                        if (++inspected > 100_000) throw new IOException("Cache data exceeds the inspection limit.");
-                        var attributes = File.GetAttributes(entry);
-                        if ((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Cache data contains a linked path.");
-                        if ((attributes & FileAttributes.Directory) != 0) directories.Push(entry);
-                        else unknownCache |= !File.Exists(Path.Combine(metadata, Path.GetRelativePath(data, entry)));
-                    }
-                }
-            }
             var dirty = false;
             if (Directory.Exists(metadata))
             {
@@ -46,7 +31,9 @@ public sealed partial class RcloneMountCoordinator
                     dirty |= DirtyCacheReader.Read(directory, paths.Cache, inspectionToken).Files.Count > 0;
                 dirty |= Directory.EnumerateFiles(metadata).Any();
             }
-            return recovery.GetEntries().Count > 0 || owned.Any(mount => !MountOwnershipStore.IsDefinitelyGone(mount)) || dirty || unknownCache
+            return owned.Any(mount => !MountOwnershipStore.IsDefinitelyGone(mount)) || dirty ||
+                HasUnverifiedCacheFiles(data, metadata, inspectionToken) ||
+                recovery.GetEntries().Any(entry => !RecoveryCacheIsClean(entry, paths.Cache, inspectionToken))
                 ? Result.Failure("mount.upload_status_unknown", "Cached files may still need recovery. Restore the drive configuration before updating.", true)
                 : Result.Success();
         }
@@ -93,7 +80,7 @@ public sealed partial class RcloneMountCoordinator
                 if (await RecoveryCacheIsCleanAsync(current, cancellationToken).ConfigureAwait(false))
                 {
                     await _recovery.RemoveAsync(id, cancellationToken).ConfigureAwait(false);
-                    ClearRecoverySnapshot(id);
+                    ClearRecoverySnapshot(id, current);
                 }
                 else pendingRecovery = true;
             }
@@ -125,7 +112,7 @@ public sealed partial class RcloneMountCoordinator
                         _unverifiedOwnedWork[owned.MountId] = owned;
                         Publish(new MountSnapshot { MountId = mountId, Lifecycle = MountLifecycle.Failed,
                             UploadStatusStale = true, UploadRecoveryRequired = true,
-                            StatusText = "A surviving drive belongs to an earlier configuration. Restore that configuration and preserve its cache." });
+                            StatusText = EarlierDriveRecoveryStatus });
                     }
                     else
                         await _ownership.RemoveAsync(owned.MountId, cancellationToken).ConfigureAwait(false);
@@ -138,7 +125,7 @@ public sealed partial class RcloneMountCoordinator
                     {
                         await _recovery.RecordOrphanAsync(owned, cancellationToken).ConfigureAwait(false);
                         _unverifiedOwnedWork[owned.MountId] = owned;
-                        Publish(Snapshot(definition, MountLifecycle.Failed, "A surviving drive cannot be verified. Preserve its cache and restart ResoDrive with its original permissions.") with
+                        Publish(Snapshot(definition, MountLifecycle.Failed, UnverifiedDriveRecoveryStatus) with
                             { UploadRecoveryRequired = true, UploadStatusStale = true });
                         continue;
                     }
@@ -162,13 +149,17 @@ public sealed partial class RcloneMountCoordinator
         }
     }
 
-    private async Task ResumePendingCacheRecoveryAsync(Dictionary<MountId, MountDefinition> definitions, CancellationToken token)
+    private async Task ResumePendingCacheRecoveryAsync(Dictionary<MountId, MountDefinition> definitions,
+        Action<MountId, Func<CancellationToken, Task<OperationResult>>>? queueRecovery, CancellationToken token)
     {
         foreach (var entry in _recovery.GetEntries())
         {
             var id = new MountId(entry.MountId);
             var operationGate = OperationGate(id);
-            await operationGate.WaitAsync(token).ConfigureAwait(false);
+            if (queueRecovery is null)
+                await operationGate.WaitAsync(token).ConfigureAwait(false);
+            else if (!await operationGate.WaitAsync(0, token).ConfigureAwait(false))
+                continue;
             var reconnect = false;
             try
             {
@@ -181,7 +172,7 @@ public sealed partial class RcloneMountCoordinator
                 if (await RecoveryCacheIsCleanAsync(current, token).ConfigureAwait(false))
                 {
                     await _recovery.RemoveAsync(id, token).ConfigureAwait(false);
-                    ClearRecoverySnapshot(id);
+                    ClearRecoverySnapshot(id, current);
                     continue;
                 }
                 if (_pausedRecovery.ContainsKey(id)) continue;
@@ -192,38 +183,97 @@ public sealed partial class RcloneMountCoordinator
                     {
                         MountId = id, Lifecycle = MountLifecycle.Failed,
                         UploadRecoveryRequired = true, UploadStatusStale = true,
-                        StatusText = $"Pending cache for {current.DisplayName}. Restore and enable the original drive configuration to finish its uploads."
+                        StatusText = PendingCacheStatus(current)
                     });
             }
             finally { operationGate.Release(); }
             // Starting takes this same operation gate. Release inspection first.
-            if (reconnect) await StartInternalAsync(id, StartIntent.CacheRecovery, token).ConfigureAwait(false);
+            if (!reconnect) continue;
+            if (queueRecovery is null)
+                await StartInternalAsync(id, StartIntent.CacheRecovery, token).ConfigureAwait(false);
+            else
+                queueRecovery(id, cancellation => StartInternalAsync(id, StartIntent.CacheRecovery, cancellation));
         }
     }
 
     private async Task<bool> RecoveryCacheIsCleanAsync(MountRecoveryEntry entry, CancellationToken token)
     {
-        if (entry.MetadataPath is null) return false;
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
             timeout.CancelAfter(TimeSpan.FromSeconds(3));
-            var status = await Task.Run(() => DirtyCacheReader.Read(entry.MetadataPath, _paths.Cache, timeout.Token), timeout.Token).ConfigureAwait(false);
-            return status.Files.Count == 0;
+            return await Task.Run(() => RecoveryCacheIsClean(entry, _paths.Cache, timeout.Token), timeout.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { return false; }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or ArgumentException or NotSupportedException)
         { return false; }
     }
 
-    private void ClearRecoverySnapshot(MountId id)
+    private static bool RecoveryCacheIsClean(MountRecoveryEntry entry, string cacheRoot, CancellationToken token)
+    {
+        if (entry.MetadataPath is null)
+        {
+            // Without rclone's recorded path we cannot attribute existing cache files to a drive.
+            // An entirely empty active cache still proves the interrupted launch left no files.
+            return !HasUnverifiedCacheFiles(Path.Combine(cacheRoot, "vfsMeta"), null, token) &&
+                !HasUnverifiedCacheFiles(Path.Combine(cacheRoot, "vfs"), null, token);
+        }
+        var (metadata, data) = GetRecordedRecoveryCachePaths(entry.MetadataPath, cacheRoot);
+        return (ManagedDataPath.Attributes(metadata) is null || DirtyCacheReader.Read(metadata, cacheRoot, token).Files.Count == 0) &&
+            !HasUnverifiedCacheFiles(data, metadata, token);
+    }
+
+    internal static (string Metadata, string Data) GetRecordedRecoveryCachePaths(string metadataPath, string cacheRoot)
+    {
+        var metadata = DirtyCacheReader.ValidatePath(metadataPath, cacheRoot);
+        var relative = Path.GetRelativePath(Path.Combine(cacheRoot, "vfsMeta"), metadata);
+        var data = Path.Combine(cacheRoot, "vfs", relative);
+        ManagedDataPath.ValidateAncestors(metadata);
+        ManagedDataPath.ValidateAncestors(data);
+        return (metadata, data);
+    }
+
+    private static bool HasUnverifiedCacheFiles(string data, string? metadata, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        ManagedDataPath.ValidateAncestors(data);
+        if (ManagedDataPath.Attributes(data) is null) return false;
+        var directories = new Stack<string>();
+        directories.Push(data);
+        var inspected = 0;
+        while (directories.TryPop(out var directory))
+        {
+            ManagedDataPath.ValidateAncestors(directory);
+            foreach (var entry in Directory.EnumerateFileSystemEntries(directory))
+            {
+                token.ThrowIfCancellationRequested();
+                if (++inspected > 100_000) throw new IOException("Cache data exceeds the inspection limit.");
+                var attributes = File.GetAttributes(entry);
+                if ((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Cache data contains a linked path.");
+                if ((attributes & FileAttributes.Directory) != 0) directories.Push(entry);
+                else if (metadata is null ||
+                    ManagedDataPath.Attributes(Path.Combine(metadata, Path.GetRelativePath(data, entry))) is not { } counterpart ||
+                    (counterpart & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static string PendingCacheStatus(MountRecoveryEntry entry) =>
+        $"Pending cache for {entry.DisplayName}. Restore and enable the original drive configuration to finish its uploads.";
+
+    private void ClearRecoverySnapshot(MountId id, MountRecoveryEntry? recovered = null)
     {
         if (_unverifiedOwnedWork.ContainsKey(id.Value) || _sessions.ContainsKey(id)) return;
         if (_definitions.TryGetValue(id, out var definition))
         {
             var waiting = _waitingConnections.TryGetValue(id, out var wait) && ConnectionRequestIsCurrent(id, wait.Generation);
-            Publish(Snapshot(definition, waiting ? MountLifecycle.WaitingForConnection : MountLifecycle.Stopped,
-                waiting ? "Waiting for connection" : "Recovered uploads completed") with
+            var failure = _snapshots.TryGetValue(id, out var previous) && previous.Lifecycle == MountLifecycle.Failed &&
+                previous.StatusText is not (EarlierDriveRecoveryStatus or UnverifiedDriveRecoveryStatus or CacheIdentityChangedStatus) &&
+                (recovered is null || previous.StatusText != PendingCacheStatus(recovered)) ? previous.StatusText : null;
+            var lifecycle = failure is not null ? MountLifecycle.Failed : waiting ? MountLifecycle.WaitingForConnection : MountLifecycle.Stopped;
+            Publish(Snapshot(definition, lifecycle, failure ?? (waiting ? "Waiting for connection" : "Not mounted")) with
                 { UploadsQueued = 0, UploadsInProgress = 0, UploadsDirty = 0, UploadErrors = 0, UploadObservedAt = DateTimeOffset.UtcNow });
         }
         else _snapshots.TryRemove(id, out _);

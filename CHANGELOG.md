@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.55] - 2026-12-05
+
+- Queue independent drives for startup while other drives recover, and limit conflicts from surviving processes to the drives, targets, and cache scopes they may use.
+- Clear stale recovery records after checking both cache data and metadata, and retain the mount error if it has a separate cause.
+- Preserve damaged entries in a cache archive and mount with the remaining cache when safe. Show archived files and offline recovery options in drive details.
+
 ## [0.3.54] - 2026-11-28
 
 - Explain when damaged cache metadata prevents upload checks, with a recovery action in the drive’s error details.

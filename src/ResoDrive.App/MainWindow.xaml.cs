@@ -505,10 +505,9 @@ public partial class MainWindow : WpfWindow
         UpdateTrayStatus();
     }
 
-    private void MountErrorDetails_Click(object sender, RoutedEventArgs e)
+    private async void MountErrorDetails_Click(object sender, RoutedEventArgs e)
     {
-        if ((sender as WpfFrameworkElement)?.DataContext is not MountRow row ||
-            string.IsNullOrWhiteSpace(row.ErrorDetail))
+        if ((sender as WpfFrameworkElement)?.DataContext is not MountRow row)
             return;
 
         if (row.UploadStatus?.CacheMetadataInvalid == true)
@@ -519,7 +518,56 @@ public partial class MainWindow : WpfWindow
             { Owner = this }.ShowDialog();
             return;
         }
-        ShowError($"{row.Name} could not be mounted", row.ErrorDetail);
+        if (row.CanArchiveOfflineCache)
+        {
+            await ExecuteUiActionAsync("Cache recovery could not finish", () => ArchiveMountCacheAsync(row));
+            return;
+        }
+        if (row.CacheArchiveAvailable)
+        {
+            if (string.IsNullOrWhiteSpace(row.ErrorDetail) ||
+                WpfMessageBox.Confirm(this, row.ErrorDetail, $"{row.Name} could not be mounted",
+                    "Open cache archive", "Close", affirmativeIsDefault: false))
+                await ExecuteUiActionAsync("Could not open cache archive", () =>
+                {
+                    OpenMountCacheArchive(row);
+                    return Task.CompletedTask;
+                });
+            return;
+        }
+        if (!string.IsNullOrWhiteSpace(row.ErrorDetail))
+            ShowError($"{row.Name} could not be mounted", row.ErrorDetail);
+    }
+
+    private async Task ArchiveMountCacheAsync(MountRow row)
+    {
+        var reason = string.IsNullOrWhiteSpace(row.ErrorDetail) ? string.Empty : $"{row.ErrorDetail}\n\n";
+        if (!WpfMessageBox.Confirm(this,
+                reason + "Set aside this drive's cached files so it can mount with an empty cache. Saved files stay on this PC. Any pending uploads in those files will stop retrying.",
+                $"Recover cache for {row.Name}?", "Set aside cache", affirmativeIsDefault: false))
+            return;
+
+        var response = await HostClient.SendAsync(new HostRequest("archive-cache", row.Id, Confirmed: true),
+            _lifetimeCancellation.Token);
+        if (!CanInteractWithHost) return;
+        if (!response.Succeeded)
+            throw new InvalidOperationException(response.ErrorMessage ?? "ResoDrive could not set aside the cache.");
+        ApplyTransferStatus(response);
+        UpdateTrayStatus();
+        if (response.Mounts?.Any(mount => mount.MountId == row.Id && mount.CacheArchiveAvailable) == true)
+        {
+            if (WpfMessageBox.Confirm(this, "The saved files are in the cache archive. You can mount the drive again.",
+                    "Cache files saved", "Open cache archive", "Close", affirmativeIsDefault: false))
+                OpenMountCacheArchive(row);
+        }
+    }
+
+    private void OpenMountCacheArchive(MountRow row)
+    {
+        var directory = RcloneMountCoordinator.GetCacheArchiveDirectory(_paths, row.Id);
+        if (!Directory.Exists(directory))
+            throw new IOException("The cache archive is no longer available.");
+        using var explorer = Process.Start(new ProcessStartInfo(directory) { UseShellExecute = true });
     }
 
     private async void JobAction_Click(object sender, RoutedEventArgs e)

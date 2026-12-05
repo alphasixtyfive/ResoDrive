@@ -106,6 +106,89 @@ public sealed class MountUploadRecoveryTests : IDisposable
         Assert.True(File.Exists(Path.Combine(Metadata, "file.txt")));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EmptyInterruptedCacheClearsItsRecoveryRecord(bool recordedPath)
+    {
+        var definition = Definition();
+        Directory.Delete(Metadata);
+        using (var store = new MountRecoveryStore(_paths))
+            await store.RecordAsync(definition, recordedPath ? Metadata : null, CancellationToken.None);
+
+        Assert.True((await RcloneMountCoordinator.CheckOfflineRecoveryAsync(_paths)).Succeeded);
+        await using var coordinator = Coordinator();
+        Assert.True((await coordinator.ReconcileAsync([definition])).Succeeded);
+        var snapshot = Assert.Single(coordinator.GetSnapshots());
+        Assert.Equal(MountLifecycle.Stopped, snapshot.Lifecycle);
+        Assert.False(snapshot.UploadRecoveryRequired);
+        Assert.True((await coordinator.CheckPendingUploadsAsync()).Succeeded);
+        using var reloaded = new MountRecoveryStore(_paths);
+        Assert.Empty(reloaded.GetEntries());
+    }
+
+    [Fact]
+    public async Task EmptyRecordedScopeClearsWithoutTouchingAnotherDrivesCache()
+    {
+        var definition = Definition();
+        using (var store = new MountRecoveryStore(_paths))
+            await store.RecordAsync(definition, Metadata, CancellationToken.None);
+        var other = Path.Combine(_paths.Cache, "vfs", "other-remote");
+        Directory.CreateDirectory(other);
+        var cachedFile = Path.Combine(other, "file.txt");
+        await File.WriteAllTextAsync(cachedFile, "other contents");
+
+        await using var coordinator = Coordinator();
+        Assert.True((await coordinator.ReconcileAsync([definition])).Succeeded);
+        Assert.False(Assert.Single(coordinator.GetSnapshots()).UploadRecoveryRequired);
+        using var reloaded = new MountRecoveryStore(_paths);
+        Assert.Empty(reloaded.GetEntries());
+        Assert.Equal("other contents", await File.ReadAllTextAsync(cachedFile));
+        Assert.False((await RcloneMountCoordinator.CheckOfflineRecoveryAsync(_paths)).Succeeded);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CacheDataWithoutMetadataKeepsItsRecoveryRecord(bool missingMetadataDirectory)
+    {
+        var definition = Definition(enabled: false);
+        if (missingMetadataDirectory) Directory.Delete(Metadata);
+        var data = Path.Combine(_paths.Cache, "vfs", "remote");
+        Directory.CreateDirectory(data);
+        var cachedFile = Path.Combine(data, "file.txt");
+        await File.WriteAllTextAsync(cachedFile, "cached contents");
+        using (var store = new MountRecoveryStore(_paths))
+            await store.RecordAsync(definition, Metadata, CancellationToken.None);
+
+        Assert.False((await RcloneMountCoordinator.CheckOfflineRecoveryAsync(_paths)).Succeeded);
+        await using var coordinator = Coordinator();
+        Assert.True((await coordinator.ReconcileAsync([definition])).Succeeded);
+        Assert.False((await coordinator.CheckPendingUploadsAsync()).Succeeded);
+        Assert.True(Assert.Single(coordinator.GetSnapshots()).UploadRecoveryRequired);
+        Assert.Equal("cached contents", await File.ReadAllTextAsync(cachedFile));
+    }
+
+    [Fact]
+    public async Task RemovingAnEmptyRecoveryRecordKeepsTheMountFailureVisible()
+    {
+        var definition = Definition();
+        await SeedAsync(definition, dirty: true);
+        await using var coordinator = Coordinator();
+        Assert.True((await coordinator.ReconcileAsync([definition])).Succeeded);
+        var failed = Assert.Single(coordinator.GetSnapshots());
+        Assert.Contains("rclone.exe", failed.StatusText, StringComparison.Ordinal);
+
+        File.Delete(Path.Combine(Metadata, "file.txt"));
+        await coordinator.RefreshHealthAsync();
+
+        var snapshot = Assert.Single(coordinator.GetSnapshots());
+        Assert.Equal(MountLifecycle.Failed, snapshot.Lifecycle);
+        Assert.Equal(failed.StatusText, snapshot.StatusText);
+        Assert.False(snapshot.UploadRecoveryRequired);
+        Assert.True((await coordinator.CheckPendingUploadsAsync()).Succeeded);
+    }
+
     [Fact]
     public async Task DisabledDrivePreservesDirtyCacheWithoutLaunchingIt()
     {
@@ -349,6 +432,7 @@ public sealed class MountUploadRecoveryTests : IDisposable
     public async Task LegacyOrphanKeepsADurableUnknownCacheMarkerUntilItCanBeInspected()
     {
         var definition = Definition(enabled: false);
+        await File.WriteAllTextAsync(Path.Combine(Metadata, "file.txt"), "{\"Dirty\":true,\"Size\":20}");
         using (var store = new MountRecoveryStore(_paths))
         {
             await store.RecordOrphanAsync(new(definition.Id.Value, 1, DateTime.UtcNow, "rclone.exe", "remote:", "R:"), CancellationToken.None);

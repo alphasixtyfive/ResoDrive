@@ -38,6 +38,26 @@ has been reviewed. Do not delete a mismatching cached copy, trim malformed JSON
 to make it appear clean, or restore a backup over a live cache. If automatic
 rechecking cannot finish, preserve both copies for manual comparison/recovery.
 
+## Recovery before mounting
+
+ResoDrive retires stale recovery records after checking both the affected cache's
+files and metadata. A cached file with no matching metadata still needs recovery.
+
+Before mounting, ResoDrive can set aside damaged cache files or a cache belonging
+to an earlier drive configuration when it can verify the cache's location and
+exclusive use. It keeps the affected data and metadata in the local cache archive
+and continues mounting. Open the drive's details to see the archive. A file in the
+archive won't upload automatically. Managed archives remain within Nextcloud
+wipe coverage.
+
+When valid metadata shows files waiting to upload to an earlier configuration,
+ResoDrive asks before setting those files aside. Restoring the original drive
+configuration remains an option for resuming those uploads.
+
+If a process may still use the cache, or the cache overlaps another drive's files,
+recovery keeps the files in place. Drives that use independent cache folders and
+targets can still mount.
+
 ## Verification on 28 November 2026
 
 A live malformed entry was backed up together with its cached file. A separate

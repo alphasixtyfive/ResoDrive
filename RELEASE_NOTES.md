@@ -1,9 +1,9 @@
-ResoDrive now explains when damaged cache metadata prevents it from checking uploads, and offers a way to back up and recheck the affected file.
+Drives with independent cache folders can mount while another drive needs recovery. ResoDrive clears stale recovery records when it verifies that the affected cache has no files left to upload.
 
-- Open the drive’s error details and choose **Back up and recheck**. ResoDrive saves the cached file and metadata, then compares the file with a separate server copy before asking rclone to refresh the entry.
-- If the copies differ, the file is still in use, or the check is interrupted, recovery keeps the available copies for review. It does not delete cached files or upload a local copy over the server version.
-- Diagnostic reports now distinguish damaged cache metadata from an unavailable upload-status connection.
+When ResoDrive can safely identify a damaged cache entry or a cache from an earlier drive configuration, it saves the affected files for review and continues mounting. The drive’s details show where to find the saved files.
 
 Update from Settings, or download **ResoDrive-Setup.exe** below. A portable ZIP is also available.
+
+If a cache warning blocks the in-app update, exit ResoDrive from the tray and choose **Exit anyway** if prompted. Then run **ResoDrive-Setup.exe**. The cached files will be available for recovery after installation.
 
 This release is unsigned. Windows App Control may still require your organization’s approval.

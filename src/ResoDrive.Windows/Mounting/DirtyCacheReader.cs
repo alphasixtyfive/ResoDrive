@@ -42,7 +42,8 @@ internal static class DirtyCacheReader
         return Read(path, cacheRoot, token);
     }
 
-    internal static DirtyCacheStatus Read(string metadataPath, string cacheRoot, CancellationToken token)
+    internal static DirtyCacheStatus Read(string metadataPath, string cacheRoot, CancellationToken token,
+        Action<CacheMetadataException>? reportMalformed = null)
     {
         var root = ValidatePath(metadataPath, cacheRoot);
         var directories = new Stack<string>();
@@ -99,7 +100,9 @@ internal static class DirtyCacheReader
                 }
                 catch (JsonException exception)
                 {
-                    throw new CacheMetadataException(root, entry, exception);
+                    var issue = new CacheMetadataException(root, entry, exception);
+                    if (reportMalformed is null) throw issue;
+                    reportMalformed(issue);
                 }
             }
         }

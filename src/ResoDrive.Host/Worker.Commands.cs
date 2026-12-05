@@ -39,6 +39,15 @@ public sealed partial class Worker
             return await HandleSyncCommandAsync(command, request, mountId, token).ConfigureAwait(false);
         if (command == "stop")
             return await HandleStopCommandAsync(request, mountId, _mounts, token).ConfigureAwait(false);
+        if (command == "archive-cache")
+        {
+            if (!request.Confirmed)
+                return new(false, "cache.archive_confirmation", "Confirm that cached files should be set aside before continuing.");
+            if (_operations.ContainsKey(MountKey(mountId)))
+                return new(false, "host.operation_in_progress", "Wait for the drive's current operation to finish.");
+            var archived = await _mounts.ArchiveOfflineCacheAsync(mountId, token).ConfigureAwait(false);
+            return archived.Succeeded ? Status() : Response(archived);
+        }
 
         return QueueMountCommand(command, request, mountId, _mounts, token);
     }

@@ -88,8 +88,13 @@ public sealed class MountRow : NotifyBase
     public string StatusToolTip => _lifecycle == MountLifecycle.Degraded && StatusText != StatusLine
         ? $"{StatusLine}\n{StatusText}" : StatusLine;
     public string ErrorDetail => _errorDetail;
+    public bool CanArchiveOfflineCache => !_hostUnavailable &&
+        _lifecycle is MountLifecycle.Stopped or MountLifecycle.Failed &&
+        UploadStatus?.UploadRecoveryRequired == true;
+    public bool CacheArchiveAvailable => UploadStatus?.CacheArchiveAvailable == true;
     public System.Windows.Visibility ErrorVisibility =>
-        (_lifecycle == MountLifecycle.Failed || UploadStatus?.CacheMetadataInvalid == true) && _errorDetail.Length > 0
+        CanArchiveOfflineCache || CacheArchiveAvailable ||
+        ((_lifecycle == MountLifecycle.Failed || UploadStatus?.CacheMetadataInvalid == true) && _errorDetail.Length > 0)
             ? System.Windows.Visibility.Visible
             : System.Windows.Visibility.Collapsed;
     public System.Windows.Visibility StatusVisibility =>
@@ -206,6 +211,7 @@ public sealed class MountRow : NotifyBase
             previous.UploadStatusStale == current.UploadStatusStale &&
             previous.UploadStatusChecking == current.UploadStatusChecking &&
             previous.CacheMetadataInvalid == current.CacheMetadataInvalid &&
+            previous.CacheArchiveAvailable == current.CacheArchiveAvailable &&
             previous.UploadRecoveryRequired == current.UploadRecoveryRequired &&
             previous.UploadDetailsTruncated == current.UploadDetailsTruncated &&
             (ReferenceEquals(previous.Uploads, current.Uploads) ||
@@ -228,6 +234,12 @@ public sealed class MountRow : NotifyBase
     private void ChangedState()
     {
         (_statusLine, _statusLineBrush) = PresentStatusLine();
+        if (CacheArchiveAvailable)
+        {
+            if (IsMounted && !_hostUnavailable && _statusLine.Length == 0) _statusLine = "Mounted";
+            _statusLine = JoinStatus(_statusLine, "Cache files saved for review");
+            if (_lifecycle != MountLifecycle.Failed) _statusLineBrush = StatusPalette.Warning;
+        }
         Changed(nameof(StatusText));
         Changed(nameof(StatusLine));
         Changed(nameof(StatusLineBrush));
@@ -238,6 +250,8 @@ public sealed class MountRow : NotifyBase
         Changed(nameof(UploadNeedsAttention));
         Changed(nameof(StatusVisibility));
         Changed(nameof(ErrorDetail));
+        Changed(nameof(CanArchiveOfflineCache));
+        Changed(nameof(CacheArchiveAvailable));
         Changed(nameof(ErrorVisibility));
         Changed(nameof(DetailText));
         Changed(nameof(StatusBrush));

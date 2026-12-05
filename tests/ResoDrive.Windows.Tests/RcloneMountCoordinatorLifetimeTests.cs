@@ -59,7 +59,7 @@ public sealed class RcloneMountCoordinatorLifetimeTests
         await using var fixture = new Fixture();
         var original = fixture.Definition;
         await fixture.Coordinator.ReconcileAsync([original]);
-        await Field<MountRecoveryStore>(fixture.Coordinator, "_recovery").RecordAsync(original, null, CancellationToken.None);
+        await fixture.SeedPendingCacheAsync(original);
         if (lowerAttemptLimit)
             Field<ConcurrentDictionary<MountId, int>>(fixture.Coordinator, "_restartAttempts")[original.Id] = 1;
         using var process = await ExitedProcessAsync();
@@ -88,8 +88,7 @@ public sealed class RcloneMountCoordinatorLifetimeTests
         await using var fixture = new Fixture();
         var original = fixture.Definition;
         await fixture.Coordinator.ReconcileAsync([original]);
-        var recovery = Field<MountRecoveryStore>(fixture.Coordinator, "_recovery");
-        await recovery.RecordAsync(original, null, CancellationToken.None);
+        await fixture.SeedPendingCacheAsync(original);
         if (lowerAttemptLimit)
             Field<ConcurrentDictionary<MountId, int>>(fixture.Coordinator, "_restartAttempts")[original.Id] = 1;
         using var process = await ExitedProcessAsync();
@@ -133,7 +132,7 @@ public sealed class RcloneMountCoordinatorLifetimeTests
         await using var fixture = new Fixture();
         var definition = fixture.Definition;
         await fixture.Coordinator.ReconcileAsync([definition]);
-        await Field<MountRecoveryStore>(fixture.Coordinator, "_recovery").RecordAsync(definition, null, CancellationToken.None);
+        await fixture.SeedPendingCacheAsync(definition);
         Assert.True((await fixture.Coordinator.StopAsync(definition.Id, allowPendingUploads: true)).Succeeded);
         var before = Assert.Single(fixture.Coordinator.GetSnapshots());
         var gate = OperationGate(fixture);
@@ -167,7 +166,7 @@ public sealed class RcloneMountCoordinatorLifetimeTests
         await using var fixture = new Fixture();
         var definition = fixture.Definition;
         await fixture.Coordinator.ReconcileAsync([definition]);
-        await Field<MountRecoveryStore>(fixture.Coordinator, "_recovery").RecordAsync(definition, null, CancellationToken.None);
+        await fixture.SeedPendingCacheAsync(definition);
         Assert.True((await fixture.Coordinator.StopAsync(definition.Id, allowPendingUploads: true)).Succeeded);
 
         var start = await fixture.Coordinator.StartAsync(definition.Id);
@@ -192,7 +191,7 @@ public sealed class RcloneMountCoordinatorLifetimeTests
         await using var fixture = new Fixture();
         var definition = fixture.Definition;
         await fixture.Coordinator.ReconcileAsync([definition]);
-        await Field<MountRecoveryStore>(fixture.Coordinator, "_recovery").RecordAsync(definition, null, CancellationToken.None);
+        await fixture.SeedPendingCacheAsync(definition);
         Assert.True((await fixture.Coordinator.StopAsync(definition.Id, allowPendingUploads: true)).Succeeded);
         var before = Assert.Single(fixture.Coordinator.GetSnapshots());
         Directory.CreateDirectory(Path.GetDirectoryName(fixture.Paths.RcloneExecutable)!);
@@ -225,7 +224,7 @@ public sealed class RcloneMountCoordinatorLifetimeTests
         await using var fixture = new Fixture();
         var definition = fixture.Definition;
         await fixture.Coordinator.ReconcileAsync([definition]);
-        await Field<MountRecoveryStore>(fixture.Coordinator, "_recovery").RecordAsync(definition, null, CancellationToken.None);
+        await fixture.SeedPendingCacheAsync(definition);
         Assert.True((await fixture.Coordinator.StopAsync(definition.Id, allowPendingUploads: true)).Succeeded);
         var attempts = Field<ConcurrentDictionary<MountId, int>>(fixture.Coordinator, "_restartAttempts");
         attempts[definition.Id] = 3;
@@ -253,7 +252,7 @@ public sealed class RcloneMountCoordinatorLifetimeTests
         await using var fixture = new Fixture();
         var original = fixture.Definition;
         await fixture.Coordinator.ReconcileAsync([original]);
-        await Field<MountRecoveryStore>(fixture.Coordinator, "_recovery").RecordAsync(original, null, CancellationToken.None);
+        await fixture.SeedPendingCacheAsync(original);
         if (lowerAttemptLimit)
             Field<ConcurrentDictionary<MountId, int>>(fixture.Coordinator, "_restartAttempts")[original.Id] = 1;
         using var process = await ExitedProcessAsync();
@@ -278,7 +277,7 @@ public sealed class RcloneMountCoordinatorLifetimeTests
         await using var fixture = new Fixture();
         var original = fixture.Definition;
         await fixture.Coordinator.ReconcileAsync([original]);
-        await Field<MountRecoveryStore>(fixture.Coordinator, "_recovery").RecordAsync(original, null, CancellationToken.None);
+        await fixture.SeedPendingCacheAsync(original);
         using var process = await ExitedProcessAsync();
         var observer = fixture.ObserveAsync(fixture.AddSession(process, original));
         await WaitUntilAsync(() => fixture.Coordinator.GetSnapshots().Single().Lifecycle == MountLifecycle.WaitingToRestart);
@@ -301,7 +300,7 @@ public sealed class RcloneMountCoordinatorLifetimeTests
         var original = fixture.Definition;
         var replacement = original with { Restart = original.Restart with { Enabled = false } };
         await fixture.Coordinator.ReconcileAsync([original]);
-        await Field<MountRecoveryStore>(fixture.Coordinator, "_recovery").RecordAsync(original, null, CancellationToken.None);
+        await fixture.SeedPendingCacheAsync(original);
         using var process = await ExitedProcessAsync();
         var session = fixture.AddSession(process, original);
         await fixture.Coordinator.ReconcileAsync([replacement]);
@@ -399,6 +398,17 @@ public sealed class RcloneMountCoordinatorLifetimeTests
         public RcloneMountCoordinator Coordinator { get; }
 
         public Fixture() => Coordinator = new(Paths.RcloneExecutable, Paths.ConfigFile, Paths, Inventory);
+
+        public async Task SeedPendingCacheAsync(MountDefinition definition)
+        {
+            var metadata = Path.Combine(Paths.Cache, "vfsMeta", definition.RemoteName);
+            var data = Path.Combine(Paths.Cache, "vfs", definition.RemoteName);
+            Directory.CreateDirectory(metadata);
+            Directory.CreateDirectory(data);
+            await File.WriteAllTextAsync(Path.Combine(data, "file.txt"), "pending upload");
+            await File.WriteAllTextAsync(Path.Combine(metadata, "file.txt"), """{"Dirty":true,"Size":14}""");
+            await Field<MountRecoveryStore>(Coordinator, "_recovery").RecordAsync(definition, metadata, CancellationToken.None);
+        }
 
         public object AddSession(Process process, MountDefinition definition)
         {

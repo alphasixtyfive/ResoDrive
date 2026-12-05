@@ -614,7 +614,9 @@ public sealed partial class Worker : BackgroundService
             _mounts.UploadStatusInvalidated += OnUploadStatusInvalidated;
         }
         var mountCoordinator = _mounts;
-        var reconciled = await mountCoordinator.ReconcileAsync(definitions, token).ConfigureAwait(false);
+        var pendingRecovery = new Dictionary<MountId, Func<CancellationToken, Task<OperationResult>>>();
+        var reconciled = await mountCoordinator.ReconcileAsync(definitions,
+            (id, start) => pendingRecovery.Add(id, start), token).ConfigureAwait(false);
         if (!reconciled.Succeeded)
         {
             return reconciled;
@@ -650,7 +652,11 @@ public sealed partial class Worker : BackgroundService
         {
             if (_beforeFirstAutoMountQueue is not null)
                 await _beforeFirstAutoMountQueue(token).ConfigureAwait(false);
-            QueueEligibleAutoMounts(token);
+            QueueEligibleAutoMounts(token, pendingRecovery);
+        }
+        foreach (var (id, start) in pendingRecovery)
+        {
+            Queue(MountKey(id), start, token, () => mountCoordinator.MarkPending(id, stopping: false));
         }
         // Status is served concurrently with initialization. Publish the first settings
         // only after automatic starts have been marked pending, so the UI cannot briefly
@@ -661,7 +667,8 @@ public sealed partial class Worker : BackgroundService
         return Result.Success();
     }
 
-    private void QueueEligibleAutoMounts(CancellationToken token)
+    private void QueueEligibleAutoMounts(CancellationToken token,
+        Dictionary<MountId, Func<CancellationToken, Task<OperationResult>>>? pendingRecovery = null)
     {
         var mountCoordinator = _mounts;
         if (mountCoordinator is null)
@@ -671,7 +678,8 @@ public sealed partial class Worker : BackgroundService
             .ToDictionary(snapshot => snapshot.MountId, snapshot => snapshot.Lifecycle);
         foreach (var definition in _definitions)
         {
-            if (!lifecycles.TryGetValue(definition.Id, out var lifecycle) ||
+            if (pendingRecovery?.ContainsKey(definition.Id) == true ||
+                !lifecycles.TryGetValue(definition.Id, out var lifecycle) ||
                 !definition.IsAutomaticStartEligible(lifecycle))
                 continue;
 

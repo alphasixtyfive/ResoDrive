@@ -90,6 +90,94 @@ public sealed class HostInitializationStatusTests : IDisposable
     }
 
     [Fact]
+    public async Task InFlightCacheRecoveryDoesNotDelayAnotherAutomaticDrive()
+    {
+        var recovering = new MountDefinition
+        {
+            Id = MountId.New(), DisplayName = "Recovering drive", RemoteName = "recovering",
+            Target = new MountTarget.Drive('R'),
+        };
+        var other = new MountDefinition
+        {
+            Id = MountId.New(), DisplayName = "Independent drive", RemoteName = "independent",
+            Target = new MountTarget.Drive('S'), AutoMount = AutoMountPolicy.OnApplicationStart,
+        };
+        _paths.EnsureCreated();
+        using (var settings = new AtomicSettingsStore(_paths))
+        {
+            var saved = await settings.SaveAsync(new ManagerSettings
+            {
+                Mounts = [MountDefinitionMapper.ToSettings(recovering), MountDefinitionMapper.ToSettings(other)]
+            }, 0);
+            Assert.True(saved.Succeeded, saved.Error?.Message);
+        }
+        var metadata = Path.Combine(_paths.Cache, "vfsMeta", recovering.RemoteName);
+        Directory.CreateDirectory(metadata);
+        await File.WriteAllTextAsync(Path.Combine(metadata, "pending.txt"), """{"Dirty":true,"Size":10}""");
+        using (var recovery = new MountRecoveryStore(_paths))
+            await recovery.RecordAsync(recovering, metadata, CancellationToken.None);
+        await File.WriteAllTextAsync(_paths.RcloneExecutable, "Preflight fixture; never launched.");
+        await File.WriteAllTextAsync(_paths.ConfigFile, """
+            [recovering]
+            type = webdav
+            url = https://recovering.example/
+
+            [independent]
+            type = webdav
+            url = https://independent.example/
+            """);
+        var recoveryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRecovery = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var coordinator = new RcloneMountCoordinator(_paths.RcloneExecutable, _paths.ConfigFile,
+            _paths, new MountTargetInventory())
+        {
+            DirectConnectionProbeAllowed = _ => true,
+            ConnectionProbe = async (endpoint, token) =>
+            {
+                if (endpoint.Host == "recovering.example")
+                {
+                    recoveryEntered.TrySetResult();
+                    await releaseRecovery.Task.WaitAsync(token);
+                }
+                return false;
+            }
+        };
+        using var http = new HttpClient(new NoNetworkHandler());
+        using var worker = new Worker(_paths, NullLogger<Worker>.Instance,
+            new TestLifetime(), new RemoteWipeClient(http));
+        typeof(Worker).GetField("_mounts", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(worker, coordinator);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await recoveryEntered.Task.WaitAsync(deadline.Token);
+            HostResponse status;
+            do
+            {
+                status = await SendAsync("status", deadline.Token);
+                if (status.Mounts?.Any(item => item.MountId == other.Id.Value &&
+                    item.Lifecycle == MountLifecycle.WaitingForConnection.ToString()) == true)
+                    break;
+                await Task.Delay(25, deadline.Token);
+            } while (true);
+
+            Assert.False(releaseRecovery.Task.IsCompleted);
+            Assert.Null(status.InitializationErrorCode);
+            Assert.Equal(MountLifecycle.Starting.ToString(),
+                Assert.Single(status.Mounts!, item => item.MountId == recovering.Id.Value).Lifecycle);
+
+            // A later authenticated reload must also remain responsive while a
+            // separately queued cache recovery is waiting on its connection.
+            Assert.True((await SendAsync("reload", deadline.Token)).Succeeded);
+        }
+        finally
+        {
+            releaseRecovery.TrySetResult();
+            await worker.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
     public async Task FailedFirstLoadReportsErrorAndCanBeRetriedWithoutRestartingHost()
     {
         _paths.EnsureCreated();
@@ -177,8 +265,11 @@ public sealed class HostInitializationStatusTests : IDisposable
         _paths.EnsureCreated();
         await File.WriteAllTextAsync(_paths.SettingsFile, "{invalid settings");
         var definition = new MountDefinition { Id = MountId.New(), DisplayName = "Disposable drive", RemoteName = "remote", Target = new MountTarget.Drive('R') };
+        var metadata = Path.Combine(_paths.Cache, "vfsMeta", definition.RemoteName);
+        Directory.CreateDirectory(metadata);
+        await File.WriteAllTextAsync(Path.Combine(metadata, "pending.txt"), """{"Dirty":true,"Size":10}""");
         using (var recovery = new MountRecoveryStore(_paths))
-            await recovery.RecordAsync(definition, null, CancellationToken.None);
+            await recovery.RecordAsync(definition, metadata, CancellationToken.None);
         using var http = new HttpClient(new NoNetworkHandler());
         using var worker = new Worker(_paths, NullLogger<Worker>.Instance, new TestLifetime(), new RemoteWipeClient(http));
         await worker.StartAsync(CancellationToken.None);
