@@ -1,6 +1,10 @@
 # Changelog
 
-## [0.3.57] (5 December 2026)
+## [0.3.58] (5 December 2026)
+
+* Let a verified previous drive session finish closing before checking its cache again and mounting the drive.
+
+## [0.3.57] (unpublished verification build)
 
 * Recover stale mount records with no saved cache location when the affected scope is empty and the other cached files remain covered by their own recovery records.
 * Verify a previous rclone process with limited Windows query access and request graceful closure when its authenticated status and disk cache both show no pending uploads.
