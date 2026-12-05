@@ -102,18 +102,38 @@ internal sealed partial class MountOwnershipStore : IDisposable
 
     internal static bool IsVerifiedRunning(OwnedMount owned)
     {
-        using var identity = OpenProcess(QueryLimitedInformation, false, owned.ProcessId);
-        return IsVerifiedRunning(owned, identity);
+        using var identity = TryOpenVerifiedIdentity(owned);
+        return identity is not null;
     }
 
-    private static bool IsVerifiedRunning(OwnedMount owned, SafeProcessHandle identity) =>
+    internal static SafeProcessHandle? TryOpenVerifiedIdentity(OwnedMount owned)
+    {
+        var identity = OpenProcess(QueryLimitedInformation, false, owned.ProcessId);
+        var verified = false;
+        try
+        {
+            verified = IsVerifiedRunning(owned, identity);
+            return verified ? identity : null;
+        }
+        finally { if (!verified) identity.Dispose(); }
+    }
+
+    internal static bool IsVerifiedRunning(OwnedMount owned, SafeProcessHandle identity) =>
         HasExactCreationTime(owned, identity) &&
         IsSameExecutablePath(ReadExecutablePath(identity), owned.ExecutablePath) &&
         GetExitCodeProcess(identity, out var exitCode) && exitCode == StillActive;
 
     private static bool HasExactCreationTime(OwnedMount owned, SafeProcessHandle identity) =>
-        !identity.IsInvalid && GetProcessTimes(identity, out var startTime, out _, out _, out _) &&
+        owned.ProcessId > 0 && !identity.IsClosed && !identity.IsInvalid && GetProcessId(identity) == (uint)owned.ProcessId &&
+        GetProcessTimes(identity, out var startTime, out _, out _, out _) &&
         DateTime.FromFileTimeUtc(startTime) == owned.StartTimeUtc;
+
+    // Windows may retain an exited PID while anyone still holds a handle. Query
+    // the same process object that was verified before asking rclone to quit.
+    internal static bool HasConfirmedExit(SafeProcessHandle identity) =>
+        !identity.IsClosed && !identity.IsInvalid &&
+        GetExitCodeProcess(identity, out var exitCode) && exitCode != StillActive &&
+        GetProcessTimes(identity, out _, out var exitTime, out _, out _) && exitTime > 0;
 
     internal static bool IsDefinitelyGone(OwnedMount owned)
     {
@@ -143,6 +163,9 @@ internal sealed partial class MountOwnershipStore : IDisposable
 
     [LibraryImport("kernel32.dll")]
     private static partial SafeProcessHandle OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, int processId);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial uint GetProcessId(SafeProcessHandle process);
 
     [LibraryImport("kernel32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

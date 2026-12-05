@@ -62,6 +62,57 @@ public sealed partial class InstallerProcessInspectionTests
     }
 
     [Fact]
+    public async Task RetainedLimitedRightsMountIdentityConfirmsNaturalExitWithoutReopeningPinnedPid()
+    {
+        using var fixture = new Fixture();
+        using var rclone = fixture.StartProcess("rclone.exe");
+        var owned = new OwnedMount(Guid.NewGuid(), rclone.Id, rclone.StartTime.ToUniversalTime(),
+            Path.Combine(fixture.Data, "rclone.exe"), "remote:", "R:");
+        // Another owner keeps a handle to the process even after it exits.
+        using var owner = OpenProcess(0x00101000, false, rclone.Id);
+        Assert.False(owner.IsInvalid);
+        using var identity = WindowsIdentity.GetCurrent();
+        SetProcessAccess(rclone, identity.User!.Value, 0x1000);
+        using var reader = CreateReaderWithoutDebugPrivilege();
+        using var retained = WindowsIdentity.RunImpersonated(reader, () => MountOwnershipStore.TryOpenVerifiedIdentity(owned));
+        try
+        {
+            Assert.NotNull(retained);
+            Assert.True(MountOwnershipStore.IsVerifiedRunning(owned, retained));
+            Assert.False(MountOwnershipStore.IsVerifiedRunning(owned with { ProcessId = Environment.ProcessId }, retained));
+            Assert.False(MountOwnershipStore.HasConfirmedExit(retained));
+            WindowsIdentity.RunImpersonated(reader, () =>
+            {
+                using var wait = OpenProcess(0x100000, false, rclone.Id);
+                Assert.True(wait.IsInvalid);
+            });
+
+            // Reopening by PID can fail while an owner holds the old object. Keep
+            // only the already verified handle available to the recovery reader.
+            SetProcessAccess(rclone, identity.User.Value, 0x20000);
+            WindowsIdentity.RunImpersonated(reader, () =>
+            {
+                Assert.Null(MountOwnershipStore.TryOpenVerifiedIdentity(owned));
+                Assert.True(MountOwnershipStore.IsVerifiedRunning(owned, retained));
+                Assert.False(MountOwnershipStore.HasConfirmedExit(retained));
+            });
+        }
+        finally
+        {
+            await rclone.StandardInput.WriteLineAsync("exit");
+            await rclone.StandardInput.FlushAsync();
+            Assert.Equal(0u, WaitForSingleObject(owner, 5000));
+        }
+        WindowsIdentity.RunImpersonated(reader, () =>
+        {
+            using var reopened = OpenProcess(0x1000, false, rclone.Id);
+            Assert.True(reopened.IsInvalid);
+            Assert.False(MountOwnershipStore.IsVerifiedRunning(owned, retained));
+            Assert.True(MountOwnershipStore.HasConfirmedExit(retained));
+        });
+    }
+
+    [Fact]
     public async Task QueryableUnrelatedProcessWithoutSynchronizationRightsDoesNotBlockMigration()
     {
         using var fixture = new Fixture();

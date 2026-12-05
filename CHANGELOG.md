@@ -1,11 +1,15 @@
 # Changelog
 
-## [0.3.56] (5 December 2026)
+## [0.3.57] (5 December 2026)
 
 * Recover stale mount records with no saved cache location when the affected scope is empty and the other cached files remain covered by their own recovery records.
 * Verify a previous rclone process with limited Windows query access and request graceful closure when its authenticated status and disk cache both show no pending uploads.
 * Offer cache recovery from the drive screen and tray, and retry the same drive after one confirmed recovery operation.
 * Use natural punctuation in messages and status text.
+
+## [0.3.56] (unpublished verification build)
+
+* Replaced before publication after a limited rights exit confirmation failure.
 
 ## [0.3.55] - 2026-12-05
 

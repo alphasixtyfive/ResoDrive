@@ -1,3 +1,4 @@
+using Microsoft.Win32.SafeHandles;
 using ResoDrive.Core.Domain;
 using ResoDrive.Core.Results;
 
@@ -37,11 +38,15 @@ public sealed partial class RcloneMountCoordinator
                 if (!MountOwnershipStore.IsSameExecutablePath(owner.ExecutablePath, _rclonePath) ||
                     !owner.Target.Equals(Target(definition.Target), StringComparison.OrdinalIgnoreCase) ||
                     owner.Source != Source(definition) || entry?.MetadataPath is not { } metadata ||
-                    !MountRecoveryStore.Matches(entry, definition) || !MountOwnershipStore.IsVerifiedRunning(owner))
+                    !MountRecoveryStore.Matches(entry, definition))
                     return OriginalProcessUnavailable();
 
+                // Keep the verified Windows process object open. An exited PID
+                // may become inaccessible or be reused before a new query.
+                using var identity = MountOwnershipStore.TryOpenVerifiedIdentity(owner);
+                if (identity is null) return OriginalProcessUnavailable();
                 var control = await _controls.LoadAsync(owner, deadline.Token).ConfigureAwait(false);
-                if (control is null || !await ControlBelongsToOriginalProcessAsync(owner, control, deadline.Token).ConfigureAwait(false))
+                if (control is null || !await ControlBelongsToOriginalProcessAsync(owner, identity, control, deadline.Token).ConfigureAwait(false))
                     return OriginalProcessUnavailable();
 
                 var scope = GetRecordedRecoveryCachePaths(metadata, _paths.Cache);
@@ -53,18 +58,18 @@ public sealed partial class RcloneMountCoordinator
                     !await RecoveryCacheIsCleanAsync(entry, deadline.Token).ConfigureAwait(false))
                     return Result.Failure<bool>("cache.recovery_uploads_pending", "The previous drive may still have uploads. Its cache was left in place.", true);
 
-                if (!await ControlBelongsToOriginalProcessAsync(owner, control, deadline.Token).ConfigureAwait(false))
+                if (!await ControlBelongsToOriginalProcessAsync(owner, identity, control, deadline.Token).ConfigureAwait(false))
                     return OriginalProcessUnavailable();
                 if (session is not null && generation != Volatile.Read(ref session.CacheGeneration))
                     return Result.Failure<bool>("cache.recovery_uploads_pending", "The cache changed during recovery. Try again when this drive is idle.", true);
 
                 if (!await VfsStatusReader.RequestQuitAsync(control.Address, control.User, control.Password, deadline.Token).ConfigureAwait(false) &&
-                    !MountOwnershipStore.IsDefinitelyGone(owner)) return OriginalProcessUnavailable();
+                    !MountOwnershipStore.HasConfirmedExit(identity)) return OriginalProcessUnavailable();
 
                 // This process may grant only limited query access. Wait for its
                 // natural exit using verified process identity, without escalation.
                 var quitDeadline = Environment.TickCount64 + (long)GracefulStopExitTimeout.TotalMilliseconds;
-                while (!MountOwnershipStore.IsDefinitelyGone(owner))
+                while (!MountOwnershipStore.HasConfirmedExit(identity))
                 {
                     if (Environment.TickCount64 >= quitDeadline)
                         return Result.Failure<bool>("cache.recovery_close_timeout", "The previous drive has not finished closing. Try recovery again shortly.", true);
@@ -91,10 +96,10 @@ public sealed partial class RcloneMountCoordinator
         finally { gate.Release(); }
     }
 
-    private static async Task<bool> ControlBelongsToOriginalProcessAsync(OwnedMount owner, PersistedMountControl control,
-        CancellationToken token) =>
+    private static async Task<bool> ControlBelongsToOriginalProcessAsync(OwnedMount owner, SafeProcessHandle identity,
+        PersistedMountControl control, CancellationToken token) =>
         await VfsStatusReader.ReadProcessIdAsync(control.Address, control.User, control.Password, token).ConfigureAwait(false) == owner.ProcessId &&
-        MountOwnershipStore.IsVerifiedRunning(owner);
+        MountOwnershipStore.IsVerifiedRunning(owner, identity);
 
     private static OperationResult<bool> OriginalProcessUnavailable() =>
         Result.Failure<bool>("cache.recovery_process_unavailable", "ResoDrive could not verify or close the previous drive safely. Its cached files remain in place.", true);
