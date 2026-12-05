@@ -6,6 +6,10 @@ namespace ResoDrive.Windows;
 
 public sealed partial class RcloneMountCoordinator
 {
+    // rclone acknowledges before running its shutdown callbacks. The Windows
+    // unmount and HTTP server shutdown can each wait up to ten seconds.
+    private static readonly TimeSpan OriginalProcessExitTimeout = TimeSpan.FromSeconds(25);
+
     // True means a monitored session is already providing the drive. False means
     // there is no prior process left to check before launching a replacement.
     private async Task<OperationResult<bool>> RecoverOriginalCacheProcessAsync(MountId id, CancellationToken token)
@@ -68,7 +72,10 @@ public sealed partial class RcloneMountCoordinator
 
                 // This process may grant only limited query access. Wait for its
                 // natural exit using verified process identity, without escalation.
-                var quitDeadline = Environment.TickCount64 + (long)GracefulStopExitTimeout.TotalMilliseconds;
+                deadline.CancelAfter(OriginalProcessExitTimeout + CacheArchiveTimeout);
+                if (_snapshots.TryGetValue(id, out var snapshot))
+                    _snapshots.TryUpdate(id, snapshot with { StatusText = "Waiting for the previous drive to close" }, snapshot);
+                var quitDeadline = Environment.TickCount64 + (long)OriginalProcessExitTimeout.TotalMilliseconds;
                 while (!MountOwnershipStore.HasConfirmedExit(identity))
                 {
                     if (Environment.TickCount64 >= quitDeadline)
@@ -82,6 +89,7 @@ public sealed partial class RcloneMountCoordinator
             _unverifiedOwnedWork.TryRemove(id.Value, out _);
             _controls.Remove(id.Value);
 
+            deadline.CancelAfter(CacheArchiveTimeout);
             if (entry is not null && await RecoveryCacheIsCleanAsync(entry, deadline.Token).ConfigureAwait(false))
             {
                 await _recovery.RemoveAsync(id, CancellationToken.None).ConfigureAwait(false);
