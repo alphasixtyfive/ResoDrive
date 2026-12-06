@@ -25,6 +25,7 @@ public sealed partial class Worker : BackgroundService
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _operations = new();
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _connectionRetryOperations = new();
     private readonly ConcurrentDictionary<MountId, HostCacheRecovery> _cacheRecoveries = new();
+    private readonly CacheRecoveryResultStore _cacheRecoveryResults;
     private readonly ConcurrentDictionary<int, Task> _tasks = new();
     private readonly ConcurrentDictionary<SyncJobId, DateTimeOffset> _scheduleAnchors = new();
     private readonly RemoteWipeStore _remoteWipe;
@@ -44,6 +45,7 @@ public sealed partial class Worker : BackgroundService
     private int _taskId;
     private bool _firstSchedulePass = true;
     private volatile bool _shutdownRequested;
+    private volatile bool _workerFaulted;
     internal bool CanResumeRemoteWipe { get; private set; } = true;
     internal bool RestartForRemoteWipe { get; private set; }
     private bool _recoveringRemoteWipe;
@@ -72,6 +74,7 @@ public sealed partial class Worker : BackgroundService
     {
         _paths = paths;
         _offlineCache = new(paths);
+        _cacheRecoveryResults = new(paths);
         _logger = logger;
         _applicationLifetime = applicationLifetime;
         _remoteWipeClient = remoteWipeClient;
@@ -101,11 +104,11 @@ public sealed partial class Worker : BackgroundService
         {
             _recoveringRemoteWipe = true;
             _sessionGuard.Update(false);
-            await Task.WhenAll(ServeAsync(stoppingToken), ResumeRemoteWipeAsync(stoppingToken)).ConfigureAwait(false);
+            await RunRelatedWorkAsync([ServeAsync, ResumeRemoteWipeAsync], stoppingToken).ConfigureAwait(false);
             return;
         }
         _store = new AtomicSettingsStore(_paths);
-        await Task.WhenAll(ServeAsync(stoppingToken), InitializeAndMonitorAsync(stoppingToken)).ConfigureAwait(false);
+        await RunRelatedWorkAsync([ServeAsync, InitializeAndMonitorAsync], stoppingToken).ConfigureAwait(false);
     }
 
     private async Task InitializeAndMonitorAsync(CancellationToken stoppingToken)
@@ -120,13 +123,29 @@ public sealed partial class Worker : BackgroundService
             LogInitializationFailure(_logger, result.Error?.Code, result.Error?.Message);
         }
         if (_shutdownRequested) return;
-        await Task.WhenAll(
-            ScheduleAsync(stoppingToken),
-            MonitorMountsAsync(stoppingToken),
-            MonitorRemoteWipeAsync(stoppingToken),
-            _inspectRuntimeUserAgent
-                ? MonitorRuntimeIdentityAsync(stoppingToken)
-                : Task.CompletedTask).ConfigureAwait(false);
+        List<Func<CancellationToken, Task>> monitors = [ScheduleAsync, MonitorMountsAsync, MonitorRemoteWipeAsync];
+        if (_inspectRuntimeUserAgent) monitors.Add(MonitorRuntimeIdentityAsync);
+        await RunRelatedWorkAsync(monitors, stoppingToken).ConfigureAwait(false);
+    }
+
+    private async Task RunRelatedWorkAsync(IReadOnlyList<Func<CancellationToken, Task>> work, CancellationToken token)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
+        await Task.WhenAll(work.Select(RunAsync)).ConfigureAwait(false);
+
+        async Task RunAsync(Func<CancellationToken, Task> run)
+        {
+            try { await run(lifetime.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            catch
+            {
+                // Cancel peer loops so a monitor failure cannot hide behind a
+                // still-running pipe listener. Retain mounts for verified adoption.
+                _workerFaulted = true;
+                await lifetime.CancelAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
     }
 
     public override async Task StopAsync(CancellationToken cancellationToken)
@@ -161,7 +180,10 @@ public sealed partial class Worker : BackgroundService
             if (_mounts is not null)
             {
                 _mounts.UploadStatusInvalidated -= OnUploadStatusInvalidated;
-                await _mounts.DisposeAsync().ConfigureAwait(false);
+                if (_workerFaulted && !_shutdownRequested && !_recoveringRemoteWipe)
+                    await _mounts.ReleaseForHostRestartAsync().ConfigureAwait(false);
+                else
+                    await _mounts.DisposeAsync().ConfigureAwait(false);
             }
             _syncs?.Dispose();
             _store?.Dispose();
@@ -318,6 +340,10 @@ public sealed partial class Worker : BackgroundService
             // hold the gate used by other drives while a cache is being checked.
             return Response(await CheckPendingUploadsAsync(token).ConfigureAwait(false));
         }
+        var archiveCompletion = command == "archive-cache" && request.CacheRecoveryId is null
+            ? new TaskCompletionSource<HostResponse>(TaskCreationOptions.RunContinuationsAsynchronously)
+            : null;
+        HostResponse response;
         await _reloadGate.WaitAsync(token).ConfigureAwait(false);
         try
         {
@@ -332,12 +358,16 @@ public sealed partial class Worker : BackgroundService
             }
             if (command is "reload" or "activate-runtime")
                 return await HandleReloadCommandAsync(command, request, token).ConfigureAwait(false);
-            return await HandleDriveCommandAsync(command, request, token).ConfigureAwait(false);
+            response = await HandleDriveCommandAsync(command, request, archiveCompletion, token).ConfigureAwait(false);
         }
         finally
         {
             _reloadGate.Release();
         }
+        // Older clients wait for completion. Only queue admission holds the gate.
+        return archiveCompletion is not null && response.Succeeded
+            ? await archiveCompletion.Task.WaitAsync(token).ConfigureAwait(false)
+            : response;
     }
 
     private async Task<HostResponse> HandleShutdownAsync(

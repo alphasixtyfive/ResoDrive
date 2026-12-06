@@ -36,7 +36,7 @@ public sealed partial class RcloneMountCoordinator
         var sawMetadata = false;
         if (ManagedDataPath.Attributes(metadata) is not null)
         {
-            foreach (var (directory, attributes) in DirtyCacheReader.Entries(metadata))
+            foreach (var (directory, attributes) in ManagedDataPath.Entries(metadata))
             {
                 token.ThrowIfCancellationRequested();
                 if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
@@ -305,7 +305,7 @@ public sealed partial class RcloneMountCoordinator
         {
             token.ThrowIfCancellationRequested();
             ManagedDataPath.ValidateAncestors(scope.Data);
-            using var entries = DirtyCacheReader.Entries(scope.Data).GetEnumerator();
+            using var entries = ManagedDataPath.Entries(scope.Data).GetEnumerator();
             if (!entries.MoveNext()) continue;
             // File attributes are available from directory enumeration. Build only
             // this directory's set when data exists, avoiding a second disk lookup
@@ -315,7 +315,7 @@ public sealed partial class RcloneMountCoordinator
             if (scope.Metadata is { } counterpart && ManagedDataPath.Attributes(counterpart) is { } attributes &&
                 (attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == FileAttributes.Directory)
             {
-                foreach (var (path, flags) in DirtyCacheReader.Entries(counterpart))
+                foreach (var (path, flags) in ManagedDataPath.Entries(counterpart))
                 {
                     token.ThrowIfCancellationRequested();
                     if ((flags & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0) names.Add(Path.GetFileName(path));

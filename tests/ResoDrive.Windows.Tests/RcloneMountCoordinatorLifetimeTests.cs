@@ -10,6 +10,35 @@ namespace ResoDrive.Windows.Tests;
 public sealed class RcloneMountCoordinatorLifetimeTests
 {
     [Fact]
+    public async Task ReleasingAFaultedHostPreservesLiveProcessAndRecoveryJournal()
+    {
+        await using var fixture = new Fixture();
+        await fixture.SeedPendingCacheAsync(fixture.Definition);
+        using var process = Process.Start(new ProcessStartInfo("cmd.exe", "/c ping -n 30 127.0.0.1 > nul")
+            { UseShellExecute = false, CreateNoWindow = true })!;
+        using var witness = Process.GetProcessById(process.Id);
+        var version = File.ReadAllText(Path.Combine(fixture.Paths.Root, "mount-upload-recovery.json"));
+        using (var ownership = new MountOwnershipStore(fixture.Paths))
+            await ownership.UpsertAsync(new OwnedMount(fixture.Definition.Id.Value, process.Id,
+                process.StartTime.ToUniversalTime(), Path.Combine(Environment.SystemDirectory, "cmd.exe"), "fixture:", "R:"), CancellationToken.None);
+        var observer = fixture.ObserveAsync(fixture.AddSession(process, fixture.Definition));
+        try
+        {
+            await fixture.DisposeCoordinatorAsync(forRestart: true);
+            await observer.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(witness.HasExited);
+            Assert.Equal(version, await File.ReadAllTextAsync(Path.Combine(fixture.Paths.Root, "mount-upload-recovery.json")));
+            using var recovered = new MountOwnershipStore(fixture.Paths);
+            Assert.Equal(witness.Id, Assert.Single(await recovered.LoadAsync(CancellationToken.None)).ProcessId);
+        }
+        finally
+        {
+            if (!witness.HasExited) witness.Kill(entireProcessTree: true);
+            await witness.WaitForExitAsync();
+        }
+    }
+
+    [Fact]
     public async Task HealthyDriveKeepsPollingWhileAnotherReadinessProbeIsBlocked()
     {
         await using var fixture = new Fixture();
@@ -628,11 +657,12 @@ public sealed class RcloneMountCoordinatorLifetimeTests
             return task;
         }
 
-        public async Task DisposeCoordinatorAsync()
+        public async Task DisposeCoordinatorAsync(bool forRestart = false)
         {
             if (_disposed) return;
             _disposed = true;
-            await Coordinator.DisposeAsync();
+            if (forRestart) await Coordinator.ReleaseForHostRestartAsync();
+            else await Coordinator.DisposeAsync();
         }
 
         public async ValueTask DisposeAsync()

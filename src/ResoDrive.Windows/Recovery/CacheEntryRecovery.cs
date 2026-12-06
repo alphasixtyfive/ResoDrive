@@ -12,7 +12,6 @@ public sealed record CacheRecoveryResult(bool Recovered, string? BackupDirectory
 // Only rclone may rewrite its cache, through an ordinary read of a verified copy.
 internal static class CacheEntryRecovery
 {
-    private static readonly JsonSerializerOptions ManifestOptions = new() { WriteIndented = true };
     internal static async Task<CacheRecoveryResult> RecoverAsync(CacheMetadataException issue, string cacheRoot,
         string mountedRoot, string backupRoot, Func<string, string, CancellationToken, Task> download,
         Func<bool> canRecover, Func<string, CancellationToken, Task>? readMounted,
@@ -49,12 +48,12 @@ internal static class CacheEntryRecovery
                 metadataHash = await BackupAsync(meta, metadataCopy, token).ConfigureAwait(false);
                 dataHash = await BackupAsync(data, dataCopy, token).ConfigureAwait(false);
             }
-            await File.WriteAllTextAsync(Path.Combine(backup, "manifest.json"), JsonSerializer.Serialize(new
+            await CacheRecoveryManifest.WriteAsync(Path.Combine(backup, "manifest.json"), new
             {
                 RelativePath = relative, MetadataSha256 = metadataHash, CachedFileSha256 = dataHash,
                 CreatedUtc = DateTimeOffset.UtcNow,
                 Instructions = "Keep these originals. Recovery does not upload, delete, or overwrite your files."
-            }, ManifestOptions), token).ConfigureAwait(false);
+            }, token).ConfigureAwait(false);
 
             progress?.Report("Comparing the cached file with the server…");
             var serverCopy = Path.Combine(backup, "server-file.bin");

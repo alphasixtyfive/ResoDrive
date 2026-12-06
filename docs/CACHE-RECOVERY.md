@@ -17,7 +17,7 @@ For the first damaged entry, recovery:
 2. Takes stable copies of the metadata and cached file while denying writes and
    deletion, flushes them to disk, and verifies their SHA-256 hashes.
 3. Writes a manifest with the relative filename and original hashes in
-   `%USERPROFILE%\ResoDrive-Recovery\entry-<date>-<unique-id>`.
+   `recovery-backups\entry-<date>-<unique-id>` under the active ResoDrive data directory.
 4. Downloads a separate server copy directly through rclone's authenticated
    `operations/copyfile` endpoint, with the recovery folder as its only destination.
 5. Compares the complete file hashes and rechecks the active cache and process.
@@ -32,10 +32,11 @@ briefly for valid metadata; a timeout never authorizes a clean verdict. Normal
 host polling independently checks the entire drive afterward. Other damaged
 entries or pending uploads can therefore keep the drive's warning active.
 
-Backups are external user exports and remain outside normal managed-cache and
-Nextcloud wipe coverage. They may contain private data. Keep them until recovery
-has been reviewed. Do not delete a mismatching cached copy, trim malformed JSON
-to make it appear clean, or restore a backup over a live cache. If automatic
+Nextcloud wipe includes these managed backup files. Copies from older builds in
+`%USERPROFILE%\ResoDrive-Recovery` were stored outside the data directory and need
+separate handling. Keep backups until recovery has been reviewed. Do not delete
+a mismatching cached copy, trim malformed JSON to make it appear clean, or
+restore a backup over a live cache. If automatic
 rechecking cannot finish, preserve both copies for manual comparison/recovery.
 
 ## Recovery before mounting
@@ -55,6 +56,11 @@ exclusive use. It keeps the affected data and metadata in the local cache archiv
 and continues mounting. Open the drive's details to see the archive. A file in the
 archive won't upload automatically. Managed archives remain within Nextcloud
 wipe coverage.
+
+You can cancel during a large cache inspection while other drives remain
+available. After an archive is saved, the drive details continue to show it
+across app restarts. Review the files for edits that still need to be copied
+back to the intended drive.
 
 When valid metadata shows files waiting to upload to an earlier configuration,
 ResoDrive offers **Recover and mount** from the drive screen or the tray. Confirm

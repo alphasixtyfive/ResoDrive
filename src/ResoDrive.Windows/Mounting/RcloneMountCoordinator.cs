@@ -36,7 +36,8 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
     private readonly SemaphoreSlim _launchGate = new(1, 1);
     private readonly CancellationTokenSource _lifetime = new();
     private enum RecoveryPause { Disconnected, ReconnectPolicy }
-    private enum StartIntent { Manual, Reconnect, CacheRecovery }
+    private enum StartIntent { Manual, Reconnect, CacheRecovery, UserRecovery }
+    private readonly SemaphoreSlim _configurationReadSlots = new(3, 3);
     private readonly ConcurrentDictionary<MountId, RecoveryPause> _pausedRecovery = new();
     private bool _initialOwnershipScanCompleted;
 
@@ -70,8 +71,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
     public IReadOnlyList<MountSnapshot> GetSnapshots() => _snapshots.Values.OrderBy(x => x.MountId.Value)
         .Select(snapshot => snapshot with
         {
-            CacheArchiveAvailable = _cacheArchives.GetOrAdd(snapshot.MountId,
-                id => Directory.Exists(CacheArchiveDirectory(_paths, id.Value)))
+            CacheArchiveAvailable = GetLatestCacheArchive(snapshot.MountId) is not null
         }).ToArray();
 
     public void SetClientUserAgent(string value)
@@ -270,7 +270,11 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
             : stopped;
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync() => ReleaseAsync(stopMounts: true);
+
+    public ValueTask ReleaseForHostRestartAsync() => ReleaseAsync(stopMounts: false);
+
+    private async ValueTask ReleaseAsync(bool stopMounts)
     {
         _cacheWatcher.Dispose();
         await _lifetime.CancelAsync().ConfigureAwait(false);
@@ -278,13 +282,12 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            var stops = _sessions
-                .ToArray()
-                .Select(item => StopCoreAsync(
-                    item.Key,
-                    item.Value.Definition,
-                    CancellationToken.None));
-            await Task.WhenAll(stops).ConfigureAwait(false);
+            if (stopMounts)
+            {
+                var stops = _sessions.ToArray().Select(item =>
+                    StopCoreAsync(item.Key, item.Value.Definition, CancellationToken.None));
+                await Task.WhenAll(stops).ConfigureAwait(false);
+            }
         }
         finally
         {
@@ -292,10 +295,14 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
             finally
             {
                 foreach (var session in _sessions.Values)
+                {
                     session.DisposeTransferChecks();
+                    if (!stopMounts) session.Process.Dispose();
+                }
                 _gate.Release();
                 _gate.Dispose();
                 _launchGate.Dispose();
+                _configurationReadSlots.Dispose();
                 foreach (var operationGate in _operationGates.Values)
                     operationGate.Dispose();
                 _ownership.Dispose();
@@ -348,7 +355,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
             if (_sessions.TryGetValue(mountId, out var active) &&
                 !ProcessTermination.HasExitedOrUnavailable(active.Process))
             {
-                if (intent == StartIntent.Manual) CommitManualStart(mountId);
+                if (intent is StartIntent.Manual or StartIntent.UserRecovery) CommitManualStart(mountId);
                 return Result.Success();
             }
             if (active is not null)
@@ -370,7 +377,8 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
                 return Fail(definition, "rclone.config_not_found", "The selected rclone configuration could not be found.");
             }
             var target = Target(definition.Target);
-            var configuration = await ReadMountConfigurationAsync(definition, cancellationToken).ConfigureAwait(false);
+            var configuration = await ReadMountConfigurationAsync(definition, cancellationToken,
+                limitParallelReads: intent != StartIntent.UserRecovery).ConfigureAwait(false);
             if (HasUnverifiedMountConflict(definition, configuration.StorageScope))
                 return Result.Failure("mount.recovery_unknown", "A surviving process may still be using this drive or its cache. Restore its original configuration before reconnecting.", true);
             CacheArchivePlan? archive = null;
@@ -409,6 +417,11 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
             if (archive is null && _recovery.Find(mountId) is { } currentRecovery &&
                 (replayWithChanges || currentRecovery.ConfigFingerprint == configuration.Exact))
                 archive = PlanCacheArchive(definition, currentRecovery, wholeCache: false, cancellationToken);
+            var unlocatedProof = unlocatedRecovery is null ? null :
+                await InspectUnlocatedCacheAsync(definition, unlocatedRecovery, configuration, cancellationToken).ConfigureAwait(false);
+            if (unlocatedRecovery is not null && unlocatedProof is null)
+                return Fail(definition, "mount.cache_identity_changed",
+                    "ResoDrive could not verify this drive's earlier cache location. " + CacheIdentityChangedStatus);
             if (archive is not null || unlocatedRecovery is not null)
             {
                 using var leaseDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -451,14 +464,15 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
                         RecordedStoragePathOverlaps(storage, entry.MetadataPath))))
                 return Fail(definition, "mount.cache_recovery_pending", "Another drive has recovery files in this cache. Reconnect or recover that drive first.");
             if (!ConnectionRequestIsCurrent(mountId, connectionGeneration)) return Result.Success();
-            if (unlocatedRecovery is not null)
+            if (unlocatedProof is not null)
             {
                 using var recoveryDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 recoveryDeadline.CancelAfter(CacheArchiveTimeout);
                 try
                 {
-                    if (!await TryRetireUnlocatedCacheAsync(definition, unlocatedRecovery, configuration, recoveryDeadline.Token).ConfigureAwait(false))
-                        return Fail(definition, "mount.cache_identity_changed", CacheIdentityChangedStatus);
+                    if (!await RetireUnlocatedCacheAsync(unlocatedProof, recoveryDeadline.Token).ConfigureAwait(false))
+                        return Fail(definition, "mount.cache_identity_changed",
+                            "The cache or a previous drive changed during recovery. Try again once the drive is idle.");
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
@@ -487,7 +501,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
                 await _controls.SaveAsync(Owned(session), control.Address, control.User, control.Password, CancellationToken.None).ConfigureAwait(false);
             // A canceled or failed preflight must not resume a deliberately paused cache.
             // Commit the user's start only once its running process is durably owned.
-            if (intent == StartIntent.Manual) CommitManualStart(mountId);
+            if (intent is StartIntent.Manual or StartIntent.UserRecovery) CommitManualStart(mountId);
             TrackExitObserver(ObserveExitAsync(session));
             recoveryLease?.Dispose();
             recoveryLease = null;
@@ -886,15 +900,27 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
     private FileStream OpenMountConfiguration() =>
         new(_configPath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.Asynchronous);
 
-    private async Task<MountCacheConfiguration> ReadMountConfigurationAsync(MountDefinition definition, CancellationToken token)
+    private async Task<MountCacheConfiguration> ReadMountConfigurationAsync(MountDefinition definition, CancellationToken token,
+        bool limitParallelReads = false)
     {
         _connectionEndpoints.TryRemove(definition.Id, out _);
         await using var stream = OpenMountConfiguration();
         var environmentOverrides = CacheEnvironmentHasOverrides();
         if (File.Exists(_paths.ConfigSecretFile))
         {
-            var remotes = await RemoteConfiguration.ReadMountAsync(_rclonePath, _configPath,
-                RclonePasswordCommand.Create(), definition.RemoteName, token).ConfigureAwait(false);
+            // A protected config read starts rclone and the password helper.
+            // End this reservation before any network probe or mount launch.
+            if (limitParallelReads) await _configurationReadSlots.WaitAsync(token).ConfigureAwait(false);
+            IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> remotes;
+            try
+            {
+                remotes = await RemoteConfiguration.ReadMountAsync(_rclonePath, _configPath,
+                    RclonePasswordCommand.Create(), definition.RemoteName, token).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (limitParallelReads) _configurationReadSlots.Release();
+            }
             if (!remotes.TryGetValue(definition.RemoteName, out var values))
                 throw new IOException("The drive's protected configuration could not be verified.");
             SetConnectionEndpoint(definition, values);
@@ -903,7 +929,6 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
             var configuration = alias
                 ? new MountCacheConfiguration(MountCacheConfiguration.FingerprintAlias(remotes))
                 : MountCacheConfiguration.FromProtectedRemote(values, environmentOverrides);
-            if (configuration.CredentialScope is null && scope is null && !alias) return configuration;
             var protectedHash = Convert.ToHexString(await SHA256.HashDataAsync(stream, token).ConfigureAwait(false));
             return configuration with
             {
@@ -926,7 +951,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
             if (scope is not null) return new(fingerprint) { ProtectedFileHash = hash, StorageScope = scope };
         }
         else _connectionEndpoints.TryRemove(definition.Id, out _);
-        return new(fingerprint);
+        return new(fingerprint) { ProtectedFileHash = hash };
     }
 
     private Session StartSession(MountDefinition definition)

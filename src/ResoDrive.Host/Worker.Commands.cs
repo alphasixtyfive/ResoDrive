@@ -27,7 +27,8 @@ public sealed partial class Worker
         return Status();
     }
 
-    private async Task<HostResponse> HandleDriveCommandAsync(string command, HostRequest request, CancellationToken token)
+    private async Task<HostResponse> HandleDriveCommandAsync(string command, HostRequest request,
+        TaskCompletionSource<HostResponse>? archiveCompletion, CancellationToken token)
     {
         if (_mounts is null)
             return new(false, "host.not_ready", "The background host is not ready.");
@@ -41,12 +42,7 @@ public sealed partial class Worker
         {
             if (!request.Confirmed)
                 return new(false, "cache.archive_confirmation", "Confirm that cached files should be set aside before continuing.");
-            if (command == "recover-cache" || request.CacheRecoveryId is not null)
-                return QueueCacheRecovery(request, mountId, command == "recover-cache", _mounts, token);
-            if (_operations.ContainsKey(MountKey(mountId)))
-                return new(false, "host.operation_in_progress", "Wait for the drive's current operation to finish.");
-            var archived = await _mounts.ArchiveOfflineCacheAsync(mountId, token).ConfigureAwait(false);
-            return archived.Succeeded ? Status() : Response(archived);
+            return QueueCacheRecovery(request, mountId, command == "recover-cache", _mounts, archiveCompletion, token);
         }
 
         return QueueMountCommand(command, request, mountId, _mounts, token);
@@ -54,23 +50,26 @@ public sealed partial class Worker
 
     private HostResponse CacheRecoveryStatus(HostRequest request) =>
         request.MountId is Guid mount && request.CacheRecoveryId is Guid recovery &&
-        _cacheRecoveries.TryGetValue(new MountId(mount), out var current) && current.Id == recovery
+        FindCacheRecovery(new MountId(mount), recovery) is { } current
             ? RecoveryResponse(current)
             : new(false, "cache.recovery_result_unavailable", "The background host no longer has this recovery result. Open drive details to check the drive and its saved files.");
+
+    private HostCacheRecovery? FindCacheRecovery(MountId mount, Guid recovery) =>
+        _cacheRecoveries.TryGetValue(mount, out var current) && current.Id == recovery
+            ? current : _cacheRecoveryResults.Find(mount, recovery);
 
     private static HostResponse RecoveryResponse(HostCacheRecovery recovery) =>
         new(true, HostBaseDirectory: AppContext.BaseDirectory) { CacheRecovery = recovery };
 
     private HostResponse QueueCacheRecovery(HostRequest request, MountId id, bool mountAfterRecovery,
-        RcloneMountCoordinator coordinator, CancellationToken token)
+        RcloneMountCoordinator coordinator, TaskCompletionSource<HostResponse>? archiveCompletion, CancellationToken token)
     {
         var definition = _definitions.SingleOrDefault(item => item.Id == id);
         if (definition is null) return new(false, "mount.not_found", "The drive no longer exists.");
         if (mountAfterRecovery && !definition.Enabled)
             return new(false, "mount.disabled", "Enable this drive before recovering and mounting it.");
 
-        if (request.CacheRecoveryId is Guid recoveryId &&
-            _cacheRecoveries.TryGetValue(id, out var current) && current.Id == recoveryId)
+        if (request.CacheRecoveryId is Guid recoveryId && FindCacheRecovery(id, recoveryId) is { } current)
             return RecoveryResponse(current);
 
         var pending = new HostCacheRecovery(request.CacheRecoveryId ?? Guid.NewGuid(), false, false, "Checking the drive and its cache…");
@@ -83,7 +82,7 @@ public sealed partial class Worker
                 _cacheRecoveries[id] = pending;
                 if (mountAfterRecovery) coordinator.MarkPending(id, stopping: false);
             },
-            result =>
+            async result =>
             {
                 var archive = coordinator.GetLatestCacheArchive(id);
                 if (archive == previousArchive) archive = null;
@@ -96,10 +95,18 @@ public sealed partial class Worker
                         _ => "Cache recovery finished. Check the drive status for its current connection.",
                     }
                     : archive is null ? "Cache recovery finished. There were no files to set aside." : "Cache recovery finished. Your files were saved for review.");
-                _cacheRecoveries[id] = pending with
+                if (archive is not null)
+                    message += " Saved files may contain changes that still need to be copied to the correct drive.";
+                var completed = pending with
                 {
                     Completed = true, Succeeded = result.Succeeded, Message = message, SavedDirectory = archive,
                 };
+                try { await _cacheRecoveryResults.SaveAsync(id, completed, token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                { LogOperationException(_logger, MountKey(id), exception); }
+                _cacheRecoveries[id] = completed;
+                archiveCompletion?.TrySetResult(result.Succeeded ? Status() : Response(result));
             });
         return !accepted ? new(false, "host.operation_in_progress", "Wait for the drive's current operation to finish.") :
             request.CacheRecoveryId is null ? Status() : RecoveryResponse(pending);

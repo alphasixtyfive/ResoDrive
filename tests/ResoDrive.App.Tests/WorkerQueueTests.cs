@@ -15,6 +15,43 @@ namespace ResoDrive.App.Tests;
 public sealed class WorkerQueueTests
 {
     [Fact]
+    public async Task CheckingUploadsDuringHostInitializationReturnsProgress()
+    {
+        await using var fixture = new Fixture();
+        var result = await fixture.ReopenedWorkerCommandAsync(new HostRequest("check-uploads",
+            ExpectedHostBaseDirectory: AppContext.BaseDirectory));
+        Assert.False(result.Succeeded);
+        Assert.Equal("mount.cache_checking", result.ErrorCode);
+    }
+
+    [Fact]
+    public async Task UnexpectedLoopFailureCancelsItsRunningPeers()
+    {
+        await using var fixture = new Fixture();
+        var loopStarted = Signal();
+        var loopCancelled = Signal();
+        var fatal = new InvalidOperationException("Disposable monitor failure");
+        Func<CancellationToken, Task>[] work =
+        [
+            async token =>
+            {
+                loopStarted.TrySetResult();
+                try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
+                finally { loopCancelled.TrySetResult(); }
+            },
+            async _ =>
+            {
+                await loopStarted.Task;
+                throw fatal;
+            }
+        ];
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            fixture.RunRelatedWorkAsync(work).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Same(fatal, failure);
+        Assert.True(loopCancelled.Task.IsCompletedSuccessfully);
+    }
+
+    [Fact]
     public async Task ConfirmedCacheRecoveryArchivesAndStartsTheSameDrive()
     {
         await using var fixture = new Fixture(pendingCache: true);
@@ -48,8 +85,35 @@ public sealed class WorkerQueueTests
         Assert.True(status.CacheRecovery.Succeeded);
         Assert.Contains("server is reachable", status.CacheRecovery.Message, StringComparison.Ordinal);
         Assert.Equal(Path.GetDirectoryName(Path.GetDirectoryName(archived)), status.CacheRecovery.SavedDirectory);
+        var reopened = await fixture.ReopenedWorkerCommandAsync(request with { Command = "cache-recovery-status" });
+        Assert.Equal(status.CacheRecovery, reopened.CacheRecovery);
         var stale = await fixture.CommandAsync(request with { Command = "cache-recovery-status", CacheRecoveryId = Guid.NewGuid() });
         Assert.Equal("cache.recovery_result_unavailable", stale.ErrorCode);
+    }
+
+    [Fact]
+    public async Task LegacyArchiveWaitsForItsResultWithoutHoldingTheReloadGate()
+    {
+        await using var fixture = new Fixture(pendingCache: true);
+        await fixture.PrepareOfflineRecoveryAsync();
+        var other = fixture.Definition with { Id = MountId.New(), DisplayName = "Other drive", RemoteName = "other", Target = new MountTarget.Drive('S') };
+        Assert.True((await fixture.Mounts.ReconcileAsync([fixture.Definition, other], (_, _) => { }, CancellationToken.None)).Succeeded);
+        var request = new HostRequest("archive-cache", fixture.Definition.Id.Value, Confirmed: true,
+            ExpectedHostBaseDirectory: AppContext.BaseDirectory);
+        Task<HostResponse> archive;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        using (await new AccountDataGuard(fixture.Paths).AcquireAsync(deadline.Token))
+        {
+            archive = fixture.CommandAsync(request);
+            while (!fixture.HasMountOperation) await Task.Delay(10, deadline.Token);
+            var unrelated = await fixture.CommandAsync(new HostRequest("start", other.Id.Value,
+                ExpectedHostBaseDirectory: AppContext.BaseDirectory)).WaitAsync(deadline.Token);
+            Assert.True(unrelated.Succeeded, unrelated.ErrorMessage);
+            Assert.False(archive.IsCompleted);
+            Assert.True(File.Exists(fixture.PendingFile));
+        }
+        Assert.True((await archive.WaitAsync(deadline.Token)).Succeeded);
+        Assert.False(File.Exists(fixture.PendingFile));
     }
 
     [Fact]
@@ -275,6 +339,7 @@ public sealed class WorkerQueueTests
             Id = MountId.New(), DisplayName = "Disposable drive", RemoteName = "fixture", Target = new MountTarget.Drive('R'),
         };
         internal EmptyInventory Inventory { get; } = new();
+        internal ApplicationPaths Paths => _paths;
         internal string PendingFile => Path.Combine(_paths.Cache, "vfs", "fixture", "pending.txt");
         internal string CacheArchiveDirectory => RcloneMountCoordinator.GetCacheArchiveDirectory(_paths, Definition.Id.Value);
         internal Fixture(Func<CancellationToken, Task<bool>>? probe = null, bool pendingCache = false)
@@ -331,6 +396,15 @@ public sealed class WorkerQueueTests
             ExpectedHostBaseDirectory: AppContext.BaseDirectory));
         internal Task<HostResponse> CommandAsync(HostRequest request) => (Task<HostResponse>)typeof(Worker)
             .GetMethod("HandleAsync", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(_worker, [request, CancellationToken.None])!;
+        internal async Task<HostResponse> ReopenedWorkerCommandAsync(HostRequest request)
+        {
+            using var reopened = new Worker(_paths, NullLogger<Worker>.Instance, new Lifetime(), _wipe);
+            return await (Task<HostResponse>)typeof(Worker).GetMethod("HandleAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(reopened, [request, CancellationToken.None])!;
+        }
+        internal Task RunRelatedWorkAsync(IReadOnlyList<Func<CancellationToken, Task>> work) =>
+            (Task)typeof(Worker).GetMethod("RunRelatedWorkAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(_worker, [work, CancellationToken.None])!;
         private ConcurrentDictionary<string, CancellationTokenSource> Operations =>
             (ConcurrentDictionary<string, CancellationTokenSource>)typeof(Worker)
                 .GetField("_operations", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(_worker)!;

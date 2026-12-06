@@ -62,6 +62,8 @@ public sealed class MountCacheArchiveTests : IDisposable
         await using var restarted = Coordinator();
         Assert.True((await restarted.ReconcileAsync([definition])).Succeeded);
         Assert.True(Assert.Single(restarted.GetSnapshots()).CacheArchiveAvailable);
+        Directory.Move(archive, Path.Combine(_paths.Root, "copied-outside-archive"));
+        Assert.False(Assert.Single(restarted.GetSnapshots()).CacheArchiveAvailable);
     }
 
     [Theory]
@@ -126,7 +128,9 @@ public sealed class MountCacheArchiveTests : IDisposable
             else
             {
                 // The invalid fixture executable fails only after preflight passes.
-                Assert.Equal("mount.start_failed", result.Error?.Code);
+                var log = Path.Combine(_paths.Logs, "resodrive-host.log");
+                Assert.True(result.Error?.Code == "mount.start_failed",
+                    result.Error?.Message + (File.Exists(log) ? await File.ReadAllTextAsync(log) : string.Empty));
                 Assert.Equal("remote:", journalStore.Find(target.Id)?.Source);
                 var preserved = Assert.Single(Directory.GetFiles(Path.Combine(_paths.Cache, "retired-records")));
                 Assert.Contains("earlier-varna:", await File.ReadAllTextAsync(preserved), StringComparison.Ordinal);

@@ -69,24 +69,10 @@ public sealed class OfflineCacheInspection(ApplicationPaths paths) : IDisposable
                 return new(absence, () => ManagedDataPath.Attributes(paths.Cache) is null);
             }
 
-            var scope = entry.MetadataPath is { } path ? RcloneMountCoordinator.GetRecordedRecoveryCachePaths(path, paths.Cache)
-                : ((string? Metadata, string? Data))(null, null);
-            RecoveryInspection inspection;
-            (long Epoch, long Generation) observation;
-            Task<CacheInspectionResult<bool>>? scan;
-            lock (_gate)
-            {
-                if (_cacheWatcher is null) return null;
-                inspection = _recoveryInspections.GetOrAdd(entry.MountId, _ => new(scope.Metadata, scope.Data));
-                if (inspection.MetadataPath != scope.Metadata)
-                {
-                    inspection.Scan.Dispose();
-                    _recoveryInspections[entry.MountId] = inspection = new(scope.Metadata, scope.Data);
-                }
-                observation = (_epoch, inspection.Generation);
-                scan = inspection.Scan.GetOrStart(observation,
-                    cancellation => RcloneMountCoordinator.RecoveryCacheIsClean(entry, paths.Cache, cancellation));
-            }
+            var observed = ObserveRecoveryScope(entry);
+            if (observed is not { } scope) return null;
+            var scan = scope.Inspection.Scan.GetOrStart(scope.Stamp,
+                cancellation => RcloneMountCoordinator.RecoveryCacheIsClean(entry, paths.Cache, cancellation));
             if (scan is null) return null;
             try
             {
@@ -94,18 +80,45 @@ public sealed class OfflineCacheInspection(ApplicationPaths paths) : IDisposable
                 return IsCurrent() ? new(completed.Value, IsCurrent) : null;
 
                 bool IsCurrent()
-                {
-                    lock (_gate)
-                        return _cacheWatcher is not null && observation == (_epoch, inspection.Generation) && completed.IsFresh &&
-                            ReferenceEquals(_recoveryInspections.GetValueOrDefault(entry.MountId), inspection);
-                }
+                    => completed.IsFresh && IsScopeCurrent(entry.MountId, scope);
             }
-            finally { inspection.Scan.ReleaseFailure(scan); }
+            finally { scope.Inspection.Scan.ReleaseFailure(scan); }
         }
         catch (TimeoutException) { return null; }
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { return null; }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or ArgumentException or Win32Exception)
         { return new(false, static () => true); }
+    }
+
+    internal Func<bool>? WatchRecoveryScope(MountRecoveryEntry entry, HashSet<string>? ownedScopes = null)
+    {
+        if (EnsureWatching() is null || ObserveRecoveryScope(entry, ownedScopes) is not { } scope) return null;
+        return () => IsScopeCurrent(entry.MountId, scope);
+    }
+
+    private ScopeObservation? ObserveRecoveryScope(MountRecoveryEntry entry, HashSet<string>? ownedScopes = null)
+    {
+        var scope = entry.MetadataPath is { } path ? RcloneMountCoordinator.GetRecordedRecoveryCachePaths(path, paths.Cache)
+            : (Metadata: Path.Combine(paths.Cache, "vfsMeta"), Data: Path.Combine(paths.Cache, "vfs"));
+        lock (_gate)
+        {
+            if (_cacheWatcher is null) return null;
+            var inspection = _recoveryInspections.GetOrAdd(entry.MountId, _ => new(scope.Metadata, scope.Data, ownedScopes));
+            if (!string.Equals(inspection.MetadataPath, scope.Metadata, StringComparison.OrdinalIgnoreCase) ||
+                !ReferenceEquals(inspection.OwnedScopes, ownedScopes))
+            {
+                inspection.Scan.Dispose();
+                _recoveryInspections[entry.MountId] = inspection = new(scope.Metadata, scope.Data, ownedScopes);
+            }
+            return new(inspection, (_epoch, inspection.Generation));
+        }
+    }
+
+    private bool IsScopeCurrent(Guid id, ScopeObservation scope)
+    {
+        lock (_gate)
+            return _cacheWatcher is not null && scope.Stamp == (_epoch, scope.Inspection.Generation) &&
+                ReferenceEquals(_recoveryInspections.GetValueOrDefault(id), scope.Inspection);
     }
 
     internal void Forget(MountId id)
@@ -146,8 +159,8 @@ public sealed class OfflineCacheInspection(ApplicationPaths paths) : IDisposable
         {
             _generation++;
             foreach (var scope in _recoveryInspections.Values)
-                if (RcloneMountCoordinator.CacheChangeAffectsMount(scope.MetadataPath, change.FullPath, oldPath) ||
-                    RcloneMountCoordinator.CacheChangeAffectsMount(scope.DataPath, change.FullPath, oldPath)) scope.Generation++;
+                if (scope.Affects(change.FullPath, change.ChangeType) ||
+                    oldPath is not null && scope.Affects(oldPath, WatcherChangeTypes.Renamed)) scope.Generation++;
         }
     }
 
@@ -201,11 +214,25 @@ public sealed class OfflineCacheInspection(ApplicationPaths paths) : IDisposable
         foreach (var inspection in _recoveryInspections.Values) inspection.Scan.Dispose();
     }
 
-    private sealed class RecoveryInspection(string? metadataPath, string? dataPath)
+    private readonly record struct ScopeObservation(RecoveryInspection Inspection, (long Epoch, long Generation) Stamp);
+
+    private sealed class RecoveryInspection(string metadataPath, string dataPath, HashSet<string>? ownedScopes)
     {
-        internal string? MetadataPath { get; } = metadataPath;
-        internal string? DataPath { get; } = dataPath;
+        internal string MetadataPath { get; } = metadataPath;
+        internal HashSet<string>? OwnedScopes { get; } = ownedScopes;
         internal CacheInspection<(long Epoch, long Generation), bool> Scan { get; } = new();
         internal long Generation { get; set; }
+
+        internal bool Affects(string path, WatcherChangeTypes change) =>
+            (AffectsTree(MetadataPath, path, change) || AffectsTree(dataPath, path, change)) &&
+            OwnedScopes?.Any(scope => path.StartsWith(Path.TrimEndingDirectorySeparator(scope) + Path.DirectorySeparatorChar,
+                StringComparison.OrdinalIgnoreCase)) != true;
+
+        // A timestamp update on a parent directory can come from a sibling's
+        // activity. Only a structural event on the parent changes our tree.
+        private static bool AffectsTree(string root, string path, WatcherChangeTypes change) =>
+            change == WatcherChangeTypes.Changed
+                ? CacheEntryRecovery.Within(path, root)
+                : RcloneMountCoordinator.CacheChangeAffectsMount(root, path);
     }
 }

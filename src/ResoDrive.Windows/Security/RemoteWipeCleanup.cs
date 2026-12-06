@@ -17,6 +17,7 @@ public static class RemoteWipeCleanup
         // Never derive deletion targets from user-selected sync paths.
         Attempt(() => DeleteDirectory(paths.ManagedSyncRoot));
         Attempt(() => DeleteDirectory(paths.Cache));
+        Attempt(() => DeleteDirectory(paths.RecoveryBackups));
         Attempt(() => DeleteDirectory(Path.Combine(root, "mount-controls")));
         Attempt(() => DeleteDirectory(paths.Logs));
         if (failures.Count != 0)

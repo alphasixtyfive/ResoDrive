@@ -41,7 +41,7 @@ public sealed partial class Worker
         Func<CancellationToken, Task<OperationResult>> action,
         CancellationToken token,
         Action? onQueued = null,
-        Action<OperationResult>? onCompleted = null)
+        Func<OperationResult, Task>? onCompleted = null)
     {
         if (_shutdownRequested)
             return false;
@@ -60,7 +60,7 @@ public sealed partial class Worker
     }
 
     private async Task RunAsync(string key, CancellationTokenSource source,
-        Func<CancellationToken, Task<OperationResult>> action, Action<OperationResult>? onCompleted)
+        Func<CancellationToken, Task<OperationResult>> action, Func<OperationResult, Task>? onCompleted)
     {
         var isSync = key.StartsWith(SyncOperationPrefix, StringComparison.Ordinal);
         OperationResult? result = null;
@@ -97,7 +97,8 @@ public sealed partial class Worker
         {
             try
             {
-                if (result is not null) onCompleted?.Invoke(result);
+                if (result is not null && onCompleted is not null)
+                    await onCompleted(result).ConfigureAwait(false);
             }
             finally
             {

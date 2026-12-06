@@ -7,6 +7,9 @@
 * Keep valid drives available when an individual settings entry is invalid and retry temporary failures in the background service.
 * Offer recovery for an unresponsive drive when its uploads are confirmed clear, and retain pending files through supported credential changes.
 * Prevent interrupted sync jobs from continuing after the background service stops unexpectedly.
+* Include new recovery backups in Nextcloud remote wipe and keep completed cache recovery results across restarts.
+* Check large caches before taking the lock used to launch drives. Limit simultaneous protected configuration reads during startup.
+* Preserve live drives for verification and adoption when the background host encounters an unexpected fault.
 
 ## [0.3.61] (6 December 2026)
 

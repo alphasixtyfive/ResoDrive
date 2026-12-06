@@ -162,7 +162,7 @@ This version uses one shared cache and encrypted configuration. A confirmed wipe
 therefore removes **all local ResoDrive account state in the active data directory**,
 including other ResoDrive connections: configuration and its protected password,
 settings and backups, setup staging/recovery files, registration tokens, managed
-cache, managed download copies, logs, ownership and scheduling records. All managed mounts and sync jobs
+cache, recovery backups, managed download copies, logs, ownership and scheduling records. All managed mounts and sync jobs
 stop first. Setup states this scope. Unsynced cache data and local changes inside
 managed download folders can be lost.
 

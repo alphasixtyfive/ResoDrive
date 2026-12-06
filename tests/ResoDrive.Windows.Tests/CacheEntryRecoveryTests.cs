@@ -173,7 +173,7 @@ public sealed class CacheEntryRecoveryTests : IDisposable
     [InlineData(@"C:\data", @"C:\data", true)]
     [InlineData(@"C:\data-other\backup", @"C:\data", false)]
     [InlineData(@"D:\backup", @"C:\data", false)]
-    public void RecoveryBackupBoundaryDoesNotAcceptManagedDataOrSiblingPrefixes(string path, string parent, bool inside)
+    public void PathContainmentRespectsDirectoryBoundaries(string path, string parent, bool inside)
         => Assert.Equal(inside, CacheEntryRecovery.Within(path, parent));
 
     [Fact]
@@ -184,6 +184,60 @@ public sealed class CacheEntryRecoveryTests : IDisposable
         Assert.False(result.Recovered);
         Assert.Null(result.BackupDirectory);
         AssertOriginals();
+    }
+
+    [Fact]
+    public async Task WipeRemovesTheManagedCachedAndServerCopiesBeforeAcknowledging()
+    {
+        var paths = new ApplicationPaths(_root);
+        var service = new CacheMetadataRecoveryService(paths);
+        var result = await service.RecoverEntryAsync(Issue(), Mounted,
+            (_, destination, token) => File.WriteAllTextAsync(destination, "disposable server contents", token),
+            () => true, null, CancellationToken.None);
+        Assert.False(result.Recovered);
+        AssertBackups(result);
+        Assert.Equal(paths.RecoveryBackups, Path.GetDirectoryName(result.BackupDirectory));
+        Assert.True(File.Exists(Path.Combine(result.BackupDirectory!, "server-file.bin")));
+
+        using var http = new HttpClient(new WipeAcknowledgement(() =>
+        {
+            Assert.False(Directory.Exists(paths.RecoveryBackups));
+            Assert.False(File.Exists(Data));
+            Assert.True(File.Exists(Path.Combine(Mounted, "file.bin")));
+        }));
+        using var client = new RemoteWipeClient(http);
+        var wipe = new RemoteWipeCoordinator(paths, client);
+        await wipe.AcceptAsync(new RemoteWipeRegistration(Guid.NewGuid(), "https://cloud.example/remote.php/dav/files/test",
+            "https://cloud.example", "test", "disposable-token"), CancellationToken.None);
+        await wipe.ResumeAsync(_ => Task.CompletedTask, CancellationToken.None);
+        Assert.Equal(RemoteWipePhase.Completed, new RemoteWipeStateStore(paths).Read()!.Phase);
+        await Assert.ThrowsAsync<IOException>(() => service.RecoverEntryAsync(
+            new CacheMetadataException(MetadataRoot, Metadata, new JsonException()), Mounted,
+            (_, _, _) => throw new InvalidOperationException("A stale repair must not download again."),
+            () => true, null, CancellationToken.None));
+        Assert.False(Directory.Exists(paths.RecoveryBackups));
+    }
+
+    [Fact]
+    public async Task InterruptedManifestWriteKeepsThePreviousCompleteFile()
+    {
+        var path = Path.Combine(_root, "manifest.json");
+        await CacheRecoveryManifest.WriteAsync(path, new { Pending = 7 }, CancellationToken.None);
+        var original = await File.ReadAllTextAsync(path);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            CacheRecoveryManifest.WriteAsync(path, new { Pending = 0 }, new CancellationToken(canceled: true)));
+        Assert.Equal(original, await File.ReadAllTextAsync(path));
+        Assert.Empty(Directory.EnumerateFiles(_root, "*.tmp"));
+    }
+
+    private sealed class WipeAcknowledgement(Action assertCleanup) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Assert.EndsWith("/index.php/core/wipe/success", request.RequestUri!.AbsoluteUri, StringComparison.Ordinal);
+            assertCleanup();
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK));
+        }
     }
 
     private CacheMetadataException Issue() => Assert.Throws<CacheMetadataException>(() => DirtyCacheReader.Read(MetadataRoot, Cache, CancellationToken.None));

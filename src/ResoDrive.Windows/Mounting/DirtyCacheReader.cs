@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.IO.Enumeration;
 using System.Text.Json;
 using ResoDrive.Core.Domain;
 
@@ -21,13 +20,6 @@ internal sealed record DirtyCacheStatus(string? MetadataPath, IReadOnlyList<Moun
 internal static class DirtyCacheReader
 {
     private const int MaximumMetadataBytes = 1024 * 1024;
-    private static readonly EnumerationOptions CacheEnumeration = new()
-    {
-        AttributesToSkip = 0,
-        IgnoreInaccessible = false,
-        BufferSize = 64 * 1024,
-    };
-
     internal static (string? MetadataPath, long EngineFiles) GetStatisticsScope(string statistics, string cacheRoot)
     {
         using var document = JsonDocument.Parse(statistics);
@@ -53,10 +45,6 @@ internal static class DirtyCacheReader
         return Read(path, cacheRoot, token);
     }
 
-    internal static IEnumerable<(string Path, FileAttributes Attributes)> Entries(string directory) =>
-        new FileSystemEnumerable<(string, FileAttributes)>(directory,
-            (ref FileSystemEntry entry) => (entry.ToFullPath(), entry.Attributes), CacheEnumeration);
-
     internal static DirtyCacheStatus Read(string metadataPath, string cacheRoot, CancellationToken token,
         Action<CacheMetadataException>? reportMalformed = null, bool stopAtFirstDirty = false)
     {
@@ -69,7 +57,7 @@ internal static class DirtyCacheReader
         {
             token.ThrowIfCancellationRequested();
             RejectReparsePoints(directory, cacheRoot);
-            foreach (var (entry, attributes) in Entries(directory))
+            foreach (var (entry, attributes) in ManagedDataPath.Entries(directory))
             {
                 token.ThrowIfCancellationRequested();
                 if ((attributes & FileAttributes.ReparsePoint) != 0)

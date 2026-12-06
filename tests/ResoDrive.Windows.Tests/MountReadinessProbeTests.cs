@@ -8,9 +8,17 @@ public sealed class MountReadinessProbeTests
     public async Task SlowFilesystemKeepsOnlyOneProbeAndCanRecover()
     {
         var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var calls = 0;
-        var probe = new MountReadinessProbe(() => { Interlocked.Increment(ref calls); return completion.Task; });
-        Assert.False(await probe.CheckAsync(TimeSpan.FromMilliseconds(30), CancellationToken.None));
+        var probe = new MountReadinessProbe(() =>
+        {
+            Interlocked.Increment(ref calls);
+            entered.TrySetResult();
+            return completion.Task;
+        });
+        var first = probe.CheckAsync(TimeSpan.FromMilliseconds(30), CancellationToken.None);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(await first);
         Assert.False(await probe.CheckAsync(TimeSpan.FromMilliseconds(30), CancellationToken.None));
         Assert.Equal(1, calls);
         completion.SetResult(true);

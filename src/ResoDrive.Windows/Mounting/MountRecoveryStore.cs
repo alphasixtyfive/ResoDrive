@@ -67,19 +67,21 @@ internal sealed class MountRecoveryStore : IDisposable
     internal static bool MatchesRecordedConfiguration(MountRecoveryEntry entry, MountDefinition definition, MountCacheConfiguration current) =>
         entry.ArgumentsKnown && entry.ConfigFingerprint is not null &&
         Matches(entry, definition) && entry.ConfigFingerprint == current.Exact &&
-        (entry.CredentialScope is null || entry.CredentialScope == current.CredentialScope);
+        (entry.CredentialScope is null || entry.CredentialScope == current.CredentialScope) &&
+        (entry.StorageScope is null || entry.StorageScope == current.StorageScope);
 
     // Keep Matches strict for an already-running process. This predicate only
     // selects an offline recovery candidate, whose current remote still needs proof.
     internal static bool MayReplay(MountRecoveryEntry entry, MountDefinition definition) =>
         Matches(entry, definition) || (entry.ArgumentsKnown && entry.MetadataPath is not null &&
-            entry.CredentialScope is not null && entry.Source == Source(definition) &&
+            (entry.CredentialScope is not null || entry.StorageScope is not null) && entry.Source == Source(definition) &&
             RcloneArgumentPolicy.ValidateMount(entry.Arguments).IsValid &&
             WithoutReplayTuning(entry.Arguments).SequenceEqual(WithoutReplayTuning(definition.Arguments), StringComparer.Ordinal));
 
     internal static bool CanReplayWithChanges(MountRecoveryEntry entry, MountDefinition definition, MountCacheConfiguration current) =>
         entry.ArgumentsKnown && entry.MetadataPath is not null && entry.ConfigFingerprint is not null &&
-        current.CredentialScope is not null && entry.CredentialScope == current.CredentialScope &&
+        (current.CredentialScope is not null && entry.CredentialScope == current.CredentialScope ||
+            current.StorageScope is not null && entry.StorageScope == current.StorageScope && entry.ConfigFingerprint == current.Exact) &&
         MayReplay(entry, definition);
 
     private static IEnumerable<string> WithoutReplayTuning(IReadOnlyList<string> arguments)

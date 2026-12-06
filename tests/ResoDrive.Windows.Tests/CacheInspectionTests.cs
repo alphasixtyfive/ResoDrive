@@ -1,9 +1,42 @@
+using System.Reflection;
 using ResoDrive.Windows;
 
 namespace ResoDrive.Windows.Tests;
 
 public sealed class CacheInspectionTests
 {
+    [Fact]
+    public void AParentTimestampChangeDoesNotInvalidateASiblingProofButStructuralChangesDo()
+    {
+        var directory = Directory.CreateTempSubdirectory("resodrive-archive-scope-").FullName;
+        var paths = new ApplicationPaths(directory);
+        var metadataRoot = Path.Combine(paths.Cache, "vfsMeta");
+        var target = Path.Combine(metadataRoot, "target");
+        Directory.CreateDirectory(target);
+        Directory.CreateDirectory(Path.Combine(metadataRoot, "sibling"));
+        var entry = new MountRecoveryEntry(Guid.NewGuid(), "target:", [], "Target", target);
+        try
+        {
+            using var inspection = new OfflineCacheInspection(paths);
+            var proof = inspection.WatchRecoveryScope(entry);
+            Assert.NotNull(proof);
+            Emit(new FileSystemEventArgs(WatcherChangeTypes.Changed, metadataRoot, "sibling"));
+            Emit(new FileSystemEventArgs(WatcherChangeTypes.Changed, paths.Cache, "vfsMeta"));
+            Assert.True(proof());
+
+            Emit(new FileSystemEventArgs(WatcherChangeTypes.Changed, target, "entry"));
+            Assert.False(proof());
+            var next = inspection.WatchRecoveryScope(entry);
+            Assert.NotNull(next);
+            Emit(new FileSystemEventArgs(WatcherChangeTypes.Deleted, paths.Cache, "vfsMeta"));
+            Assert.False(next());
+
+            void Emit(FileSystemEventArgs change) => typeof(OfflineCacheInspection)
+                .GetMethod("CacheChanged", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(inspection, [change]);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
     [Fact]
     public async Task AResponseDeadlineDoesNotRestartTheProgressingScan()
     {

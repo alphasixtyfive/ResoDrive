@@ -79,6 +79,45 @@ public sealed class MountCacheCredentialRecoveryTests : IDisposable
             Assert.Single(journal.GetEntries()).ConfigFingerprint);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GenericRemoteAllowsTuningChangesOnlyWithTheOriginalConfigAndPhysicalScope(bool newPassword)
+    {
+        var definition = Definition() with { Arguments = ["--vfs-cache-mode=full", "--timeout=12s"] };
+        var original = Remote("original");
+        original["vendor"] = "other";
+        var current = new Dictionary<string, string>(original);
+        if (newPassword) current["pass"] = "different";
+        var (_, data) = await SeedAsync(definition, original, includeCredentialScope: false, physicalNamespace: "remote",
+            includeStorageScope: true);
+        await using var coordinator = Coordinator(definition, current, driveOccupied: true);
+        Assert.True((await coordinator.ReconcileAsync([definition], (_, _) => { }, CancellationToken.None)).Succeeded);
+
+        var result = await coordinator.StartAsync(definition.Id);
+
+        Assert.Equal(newPassword ? "mount.cache_identity_changed" : "mount.target_in_use", result.Error?.Code);
+        Assert.Equal("pending contents", await File.ReadAllTextAsync(data));
+        Assert.False(Directory.Exists(RcloneMountCoordinator.GetCacheArchiveDirectory(_paths, definition.Id.Value)));
+    }
+
+    [Fact]
+    public async Task UnchangedConfigCannotReplayPendingFilesAfterAnEnvironmentOverrideObscuresItsScope()
+    {
+        var definition = Definition();
+        var original = Remote("original");
+        original["vendor"] = "other";
+        var (_, data) = await SeedAsync(definition, original, includeCredentialScope: false, physicalNamespace: "remote",
+            includeStorageScope: true);
+        await using var coordinator = Coordinator(definition, original, driveOccupied: true, hasEnvironmentOverrides: true);
+        Assert.True((await coordinator.ReconcileAsync([definition], (_, _) => { }, CancellationToken.None)).Succeeded);
+
+        var result = await coordinator.StartAsync(definition.Id);
+
+        Assert.Equal("mount.cache_identity_changed", result.Error?.Code);
+        Assert.Equal("pending contents", await File.ReadAllTextAsync(data));
+    }
+
     [Fact]
     public async Task GoneLegacyOrphanCannotReplayUnlocatedPendingFilesUnderTheCurrentRemote()
     {
@@ -161,7 +200,8 @@ public sealed class MountCacheCredentialRecoveryTests : IDisposable
     };
 
     private async Task<(string Metadata, string Data)> SeedAsync(MountDefinition definition,
-        IReadOnlyDictionary<string, string> remote, bool includeCredentialScope, string physicalNamespace)
+        IReadOnlyDictionary<string, string> remote, bool includeCredentialScope, string physicalNamespace,
+        bool includeStorageScope = false)
     {
         _paths.EnsureCreated();
         Directory.CreateDirectory(Path.GetDirectoryName(_paths.RcloneExecutable)!);
@@ -175,10 +215,12 @@ public sealed class MountCacheCredentialRecoveryTests : IDisposable
         await File.WriteAllTextAsync(metadata, """{"Dirty":true,"Size":16}""");
         await File.WriteAllTextAsync(data, "pending contents");
         var configuration = MountCacheConfiguration.FromProtectedRemote(remote, false);
+        var scope = includeStorageScope ? MountStorageScope.Resolve(definition.RemoteName, definition.RemotePath,
+            new Dictionary<string, IReadOnlyDictionary<string, string>> { [definition.RemoteName] = remote }) : null;
         using var journal = new MountRecoveryStore(_paths);
         await journal.RecordAsync(definition with { Arguments = ["--vfs-cache-mode=full", "--timeout=10s"] },
             Path.GetDirectoryName(metadata), CancellationToken.None, configuration.Exact,
-            includeCredentialScope ? configuration.CredentialScope : null);
+            includeCredentialScope ? configuration.CredentialScope : null, scope);
         return (metadata, data);
     }
 

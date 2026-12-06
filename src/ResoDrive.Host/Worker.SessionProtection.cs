@@ -10,9 +10,9 @@ public sealed partial class Worker
 
     private async Task<OperationResult> CheckPendingUploadsAsync(CancellationToken token)
     {
-        if (_mounts is not null) return await _mounts.CheckPendingUploadsAsync(token).ConfigureAwait(false);
+        if (Volatile.Read(ref _mounts) is { } mounts) return await mounts.CheckPendingUploadsAsync(token).ConfigureAwait(false);
         if (Volatile.Read(ref _settings) is null && Volatile.Read(ref _initializationFailure) is null)
-            return Result.Failure("mount.upload_status_unknown", "ResoDrive is still checking cached uploads.", true);
+            return Result.Failure("mount.cache_checking", "ResoDrive is still checking cached uploads. Try again once the check has finished.", true);
         return await _offlineCache.CheckAsync(token).ConfigureAwait(false);
     }
 

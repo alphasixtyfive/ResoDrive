@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Text.Json;
 using ResoDrive.Core.Domain;
 using ResoDrive.Core.Results;
 
@@ -8,11 +7,42 @@ namespace ResoDrive.Windows;
 public sealed partial class RcloneMountCoordinator
 {
     private static readonly TimeSpan CacheArchiveTimeout = TimeSpan.FromSeconds(4);
-    private readonly ConcurrentDictionary<MountId, bool> _cacheArchives = new();
     private readonly ConcurrentDictionary<MountId, string> _latestCacheArchives = new();
     private readonly AccountDataGuard _cacheAccountData;
 
-    public string? GetLatestCacheArchive(MountId id) => _latestCacheArchives.GetValueOrDefault(id);
+    public string? GetLatestCacheArchive(MountId id)
+    {
+        try
+        {
+            var directory = CacheArchiveDirectory(_paths, id.Value);
+            if (!Directory.Exists(directory))
+            {
+                _latestCacheArchives.TryRemove(id, out _);
+                return null;
+            }
+            ManagedDataPath.ValidateAncestors(directory);
+            if (_latestCacheArchives.TryGetValue(id, out var latest) && HasSavedFiles(latest)) return latest;
+            var existing = Directory.EnumerateDirectories(directory)
+                .Where(path => Guid.TryParseExact(Path.GetFileName(path), "N", out _) && HasSavedFiles(path))
+                .MaxBy(Directory.GetCreationTimeUtc);
+            if (existing is not null) return _latestCacheArchives[id] = existing;
+            _latestCacheArchives.TryRemove(id, out _);
+        }
+        catch (Exception exception) when (Expected(exception)) { }
+        return null;
+    }
+
+    private static bool HasSavedFiles(string path)
+    {
+        if (ManagedDataPath.Attributes(path) is not { } attributes ||
+            (attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory) return false;
+        return HasContents(Path.Combine(path, "files")) || HasContents(Path.Combine(path, "metadata"));
+
+        static bool HasContents(string folder) =>
+            ManagedDataPath.Attributes(folder) is { } flags &&
+            (flags & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == FileAttributes.Directory &&
+            Directory.EnumerateFileSystemEntries(folder).Any();
+    }
 
     public static string GetCacheArchiveDirectory(ApplicationPaths paths, Guid mountId)
     {
@@ -36,11 +66,11 @@ public sealed partial class RcloneMountCoordinator
         if (_recovery.Find(id) is { MetadataPath: not null })
         {
             if (await CanReplayChangedOfflineCacheAsync(id, token).ConfigureAwait(false))
-                return await StartAsync(id, token).ConfigureAwait(false);
+                return await StartInternalAsync(id, StartIntent.UserRecovery, token).ConfigureAwait(false);
             var archive = await ArchiveOfflineCacheAsync(id, token).ConfigureAwait(false);
             if (!archive.Succeeded) return archive;
         }
-        return await StartAsync(id, token).ConfigureAwait(false);
+        return await StartInternalAsync(id, StartIntent.UserRecovery, token).ConfigureAwait(false);
     }
 
     private async Task<bool> CanReplayChangedOfflineCacheAsync(MountId id, CancellationToken token)
@@ -50,7 +80,7 @@ public sealed partial class RcloneMountCoordinator
         try
         {
             if (!_definitions.TryGetValue(id, out var definition) ||
-                _recovery.Find(id) is not { CredentialScope: not null, MetadataPath: not null } entry ||
+                _recovery.Find(id) is not { MetadataPath: not null } entry ||
                 !MountRecoveryStore.MayReplay(entry, definition))
                 return false;
 
@@ -75,6 +105,9 @@ public sealed partial class RcloneMountCoordinator
                 return Result.Failure("mount.not_found", "The drive no longer exists.");
             if (_recovery.Find(id) is not { } entry)
                 return Result.Success();
+            // The directory walk is cancellable and holds only this drive's
+            // operation gate. Other drives may launch while we inspect it.
+            var plan = PlanCacheArchive(definition, entry, wholeCache: true, token, confirmed: true);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(CacheArchiveTimeout);
             using var lease = await _cacheAccountData.AcquireAsync(deadline.Token).ConfigureAwait(false);
@@ -90,7 +123,6 @@ public sealed partial class RcloneMountCoordinator
                 }
                 else
                 {
-                    var plan = PlanCacheArchive(definition, entry, wholeCache: true, deadline.Token, confirmed: true);
                     await ArchivePlanAsync(definition, plan!, deadline.Token).ConfigureAwait(false);
                 }
                 _restartAttempts.TryRemove(id, out _);
@@ -118,7 +150,7 @@ public sealed partial class RcloneMountCoordinator
     {
         if (entry.MetadataPath is not { } metadataPath) return null;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(CacheArchiveTimeout);
+        if (!wholeCache) deadline.CancelAfter(CacheArchiveTimeout);
         var issues = new List<CacheMetadataException>();
         try
         {
@@ -127,10 +159,13 @@ public sealed partial class RcloneMountCoordinator
             var moves = new List<CacheMove>();
             if (wholeCache)
             {
+                var current = _recordedCacheInspection.WatchRecoveryScope(entry)
+                    ?? throw new IOException("ResoDrive could not monitor this cache safely.");
                 if (!confirmed && HasVerifiedDirtyMetadata(metadata, deadline.Token)) return null;
                 AddCacheMove(moves, data, Path.Combine(destination, "files"), directory: true, deadline.Token);
                 AddCacheMove(moves, metadata, Path.Combine(destination, "metadata"), directory: true, deadline.Token);
-                return new(entry, destination, moves, WholeCache: true, Confirmed: confirmed);
+                EnsureArchiveIsCurrent(current);
+                return new(entry, destination, moves, WholeCache: true, IsCurrent: current);
             }
 
             if (!Directory.Exists(metadata)) return null;
@@ -142,7 +177,7 @@ public sealed partial class RcloneMountCoordinator
                 AddCacheMove(moves, Path.Combine(data, relative), Path.Combine(destination, "files", relative), directory: false, deadline.Token);
                 AddCacheMove(moves, metadataFile, Path.Combine(destination, "metadata", relative), directory: false, deadline.Token);
             }
-            return moves.Count == 0 ? null : new(entry, destination, moves, WholeCache: false, Confirmed: false);
+            return moves.Count == 0 ? null : new(entry, destination, moves, WholeCache: false);
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
@@ -156,7 +191,7 @@ public sealed partial class RcloneMountCoordinator
     }
 
     private bool HasVerifiedDirtyMetadata(string metadata, CancellationToken token) =>
-        Directory.Exists(metadata) && DirtyCacheReader.Read(metadata, _paths.Cache, token, IgnoreMalformed).Files.Count != 0;
+        Directory.Exists(metadata) && DirtyCacheReader.Read(metadata, _paths.Cache, token, IgnoreMalformed, stopAtFirstDirty: true).Files.Count != 0;
 
     // Malformed entries cannot confirm an upload. Only known dirty entries
     // require explicit permission before setting aside an incompatible cache.
@@ -186,17 +221,20 @@ public sealed partial class RcloneMountCoordinator
         try
         {
             await ValidateCacheArchiveOwnershipAsync(definition, plan.Entry, deadline.Token).ConfigureAwait(false);
-            if (plan.WholeCache && !plan.Confirmed &&
-                HasVerifiedDirtyMetadata(GetArchiveSourcePaths(plan.Entry, plan.Entry.MetadataPath!).Metadata, deadline.Token))
-                throw new IOException("This cache has pending uploads. Open drive details to review recovery options.");
             await ArchiveCacheMovesAsync(definition.Id, plan.Entry, plan.Destination, plan.Moves,
                 () => plan.WholeCache ? _recovery.RemoveAsync(definition.Id, CancellationToken.None) : Task.CompletedTask,
-                deadline.Token).ConfigureAwait(false);
+                plan.IsCurrent, deadline.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
             throw new IOException("The cache could not be set aside in time. Retry the drive when the cache is idle.");
         }
+    }
+
+    private static void EnsureArchiveIsCurrent(Func<bool>? isCurrent)
+    {
+        if (isCurrent?.Invoke() == false)
+            throw new IOException("Cached files changed during recovery. Close files using this drive and try again.");
     }
 
     // The caller holds this drive's operation gate and the launch gate. A stopped
@@ -254,6 +292,7 @@ public sealed partial class RcloneMountCoordinator
             throw new IOException("Cache recovery requires ordinary files and folders.");
         if (directory)
         {
+            if (!Directory.EnumerateFileSystemEntries(source).Any()) return;
             ManagedDataPath.ValidateTree(source, token);
             moves.Add(new(source, destination, IsDirectory: true));
         }
@@ -265,23 +304,25 @@ public sealed partial class RcloneMountCoordinator
     }
 
     private async Task ArchiveCacheMovesAsync(MountId id, MountRecoveryEntry entry, string destination,
-        List<CacheMove> moves, Func<Task> commit, CancellationToken token)
+        List<CacheMove> moves, Func<Task> commit, Func<bool>? isCurrent, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         if (moves.Count == 0)
         {
+            EnsureArchiveIsCurrent(isCurrent);
             await commit().ConfigureAwait(false);
             return;
         }
         ManagedDataPath.ValidateAncestors(destination);
         Directory.CreateDirectory(destination);
-        await File.WriteAllTextAsync(Path.Combine(destination, "manifest.json"), JsonSerializer.Serialize(new
+        await CacheRecoveryManifest.WriteAsync(Path.Combine(destination, "manifest.json"), new
         {
-            drive = entry.DisplayName, source = entry.Source, createdUtc = DateTimeOffset.UtcNow
-        }), token).ConfigureAwait(false);
+            drive = entry.DisplayName, source = entry.Source, createdUtc = DateTimeOffset.UtcNow, wholeCache = isCurrent is not null
+        }, token).ConfigureAwait(false);
         var applied = new Stack<CacheMove>();
         try
         {
+            EnsureArchiveIsCurrent(isCurrent);
             foreach (var move in moves)
             {
                 token.ThrowIfCancellationRequested();
@@ -291,7 +332,6 @@ public sealed partial class RcloneMountCoordinator
                 applied.Push(move);
             }
             await commit().ConfigureAwait(false);
-            _cacheArchives[id] = true;
             _latestCacheArchives[id] = destination;
         }
         catch (Exception exception) when (Expected(exception) || exception is OperationCanceledException)
@@ -303,7 +343,6 @@ public sealed partial class RcloneMountCoordinator
                 catch (Exception rollback) when (Expected(rollback)) { rollbackFailures.Add(rollback); }
             }
             if (rollbackFailures.Count == 0) throw;
-            _cacheArchives[id] = true;
             _latestCacheArchives[id] = destination;
             rollbackFailures.Add(exception);
             throw new IOException("Recovery stopped partway through. Some files were saved in the cache archive. Open drive details to review them.",
@@ -339,5 +378,5 @@ public sealed partial class RcloneMountCoordinator
     }
 
     private sealed record CacheArchivePlan(MountRecoveryEntry Entry, string Destination, List<CacheMove> Moves,
-        bool WholeCache, bool Confirmed);
+        bool WholeCache, Func<bool>? IsCurrent = null);
 }

@@ -58,7 +58,7 @@ public partial class MainWindow
                 ? "ResoDrive checks the previous drive session and its cache before retrying the mount."
                 : "ResoDrive checks the drive’s cache and saves files that need review.";
             dialog = CreateCacheRecoveryWindow(row, action,
-                guidance + " Files set aside stay on this PC. Their pending uploads stop retrying.",
+                guidance + " Files set aside stay on this PC. Review them for changes that still need to be copied to the correct drive.",
                 (progress, token) => RecoverThroughHostAsync(row.Id, mountAfterRecovery, progress, token));
         }
         else if (row.CacheArchiveAvailable)
@@ -67,7 +67,7 @@ public partial class MainWindow
             var savedFolder = Directory.Exists(folder) ? folder : null;
             dialog = new CacheRecoveryWindow(row.Name, string.Empty, string.Empty, null,
                 new CacheRecoveryResult(savedFolder is not null, savedFolder,
-                    savedFolder is not null ? "These files were saved during cache recovery." : "The saved folder is no longer available."));
+                    savedFolder is not null ? "Review these files for changes that may still need to be copied to the correct drive." : "The saved folder is no longer available."));
         }
         else return Task.CompletedTask;
 
@@ -98,37 +98,28 @@ public partial class MainWindow
         IProgress<string> progress, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCancellation.Token);
-        deadline.CancelAfter(TimeSpan.FromMinutes(2));
+        var lifetime = _lifetimeCancellation.Token;
         var request = new HostRequest(mountAfterRecovery ? "recover-cache" : "archive-cache", driveId, Confirmed: true)
         {
             CacheRecoveryId = Guid.NewGuid(),
         };
         var cancellationSent = false;
-        try
+        var response = await SendRecoveryRequestAsync(request, lifetime).ConfigureAwait(false);
+        while (response.CacheRecovery is { } recovery)
         {
-            var response = await SendRecoveryRequestAsync(request, deadline.Token).ConfigureAwait(false);
-            while (response.CacheRecovery is { } recovery)
+            if (recovery.Completed)
+                return new CacheRecoveryResult(recovery.Succeeded, recovery.SavedDirectory, recovery.Message);
+            var sendCancellation = cancel.IsCancellationRequested && !cancellationSent;
+            cancellationSent |= sendCancellation;
+            if (!cancellationSent) progress.Report(recovery.Message);
+            await Task.Delay(TimeSpan.FromMilliseconds(350), lifetime).ConfigureAwait(false);
+            response = await SendRecoveryRequestAsync(request with
             {
-                if (recovery.Completed)
-                    return new CacheRecoveryResult(recovery.Succeeded, recovery.SavedDirectory, recovery.Message);
-                var sendCancellation = cancel.IsCancellationRequested && !cancellationSent;
-                cancellationSent |= sendCancellation;
-                if (!cancellationSent) progress.Report(recovery.Message);
-                await Task.Delay(TimeSpan.FromMilliseconds(350), deadline.Token).ConfigureAwait(false);
-                response = await SendRecoveryRequestAsync(request with
-                {
-                    Command = sendCancellation ? "cancel-cache-recovery" : "cache-recovery-status",
-                }, deadline.Token).ConfigureAwait(false);
-            }
-            return new CacheRecoveryResult(false, null,
-                response.ErrorMessage ?? "The background host didn’t return a recovery result. Check the drive and its saved files from drive details.");
+                Command = sendCancellation ? "cancel-cache-recovery" : "cache-recovery-status",
+            }, lifetime).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (!_lifetimeCancellation.IsCancellationRequested && deadline.IsCancellationRequested)
-        {
-            return new CacheRecoveryResult(false, null,
-                "ResoDrive is still waiting for the recovery result. Check the drive and its saved files from drive details.");
-        }
+        return new CacheRecoveryResult(false, null,
+            response.ErrorMessage ?? "The background host didn’t return a recovery result. Check the drive and its saved files from drive details.");
     }
 
     private static async Task<HostResponse> SendRecoveryRequestAsync(HostRequest request, CancellationToken token)

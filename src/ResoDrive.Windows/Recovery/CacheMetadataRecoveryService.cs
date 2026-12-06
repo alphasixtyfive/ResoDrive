@@ -34,13 +34,9 @@ public sealed class CacheMetadataRecoveryService(ApplicationPaths paths, Account
                     ? "Upload status is unavailable. Check the connection and retry; the cache was left unchanged."
                     : "No damaged metadata was found. ResoDrive will refresh the upload status automatically.");
 
-            var backupRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "ResoDrive-Recovery");
-            if (CacheEntryRecovery.Within(backupRoot, paths.Root))
-                return new(false, null, "The recovery folder falls inside this custom ResoDrive data folder. Preserve the cache in a separate location before attempting manual recovery.");
-            var result = await CacheEntryRecovery.RecoverAsync(issue, paths.Cache, owned.Target, backupRoot,
+            var result = await RecoverEntryAsync(issue, owned.Target,
                 (relative, destination, cancellation) => DownloadAsync(control, owned.Source, relative, destination, cancellation),
-                () => !_accountData.IsBlocked && !ProcessTermination.HasExitedOrUnavailable(process),
-                readMounted: null, progress, token).ConfigureAwait(false);
+                () => !ProcessTermination.HasExitedOrUnavailable(process), progress, token).ConfigureAwait(false);
             if (result.Failure is { } failure)
                 new ProcessDiagnosticLog(paths.UiLogFile, accountData: _accountData).Exception("cache.recovery_failed", failure);
             return deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested
@@ -56,6 +52,18 @@ public sealed class CacheMetadataRecoveryService(ApplicationPaths paths, Account
         {
             return new(false, null, "The drive could not be checked safely. Reconnect its original configuration and try again; your cache was left unchanged.");
         }
+    }
+
+    internal async Task<CacheRecoveryResult> RecoverEntryAsync(CacheMetadataException issue, string target,
+        Func<string, string, CancellationToken, Task> download, Func<bool> processVerified,
+        IProgress<string>? progress, CancellationToken token)
+    {
+        // Keep wipe and recovery writes ordered, including the comparison
+        // download that rclone creates on behalf of this process.
+        using var lease = await _accountData.AcquireAsync(token).ConfigureAwait(false);
+        return await CacheEntryRecovery.RecoverAsync(issue, paths.Cache, target, paths.RecoveryBackups,
+            download, () => !_accountData.IsBlocked && processVerified(),
+            readMounted: null, progress, token).ConfigureAwait(false);
     }
 
     private static async Task DownloadAsync(PersistedMountControl control, string source, string relative,

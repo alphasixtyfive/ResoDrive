@@ -1,34 +1,30 @@
-using System.Text.Json;
 using ResoDrive.Core.Domain;
 
 namespace ResoDrive.Windows;
 
 public sealed partial class RcloneMountCoordinator
 {
-    // The caller holds the operation gate, launch gate, and account write lease.
-    // Recovery only retires this drive's record. Other sessions keep their files
-    // and durable recovery records even when their known scopes contain uploads.
-    private async Task<bool> TryRetireUnlocatedCacheAsync(MountDefinition definition, MountRecoveryEntry entry,
+    // The filesystem walk holds this drive's operation gate only. Active
+    // ownership and the watched cache are rechecked before committing.
+    private async Task<UnlocatedCacheProof?> InspectUnlocatedCacheAsync(MountDefinition definition, MountRecoveryEntry entry,
         MountCacheConfiguration expected, CancellationToken inspection)
     {
         if (entry.MetadataPath is not null || _sessions.ContainsKey(definition.Id) ||
-            HasUnverifiedMountConflict(definition, expected.StorageScope)) return false;
+            HasUnverifiedMountConflict(definition, expected.StorageScope)) return Reject("The current drive or its cache may still be in use.");
 
         var separator = entry.Source.IndexOf(':');
-        if (separator <= 0) return false;
+        if (separator <= 0) return Reject("The previous drive source is incomplete.");
         var historical = definition with { RemoteName = entry.Source[..separator], RemotePath = entry.Source[(separator + 1)..] };
-        if (HasUnverifiedMountConflict(historical, entry.StorageScope)) return false;
+        if (HasUnverifiedMountConflict(historical, entry.StorageScope)) return Reject("The previous drive or its cache may still be in use.");
 
         try
         {
-            var currentConfiguration = await ReadMountConfigurationAsync(definition, inspection).ConfigureAwait(false);
-            if (currentConfiguration.Exact != expected.Exact || currentConfiguration.StorageScope != expected.StorageScope) return false;
             var owned = await _ownership.LoadAsync(inspection).ConfigureAwait(false);
             var live = owned.Where(item => !MountOwnershipStore.IsDefinitelyGone(item)).ToArray();
-            // The launcher cannot start a new process while we inspect. A process
-            // that is still being adopted or has no verified owner is uncertain.
+            // A process that is still being adopted or has no verified owner
+            // is uncertain. Commit also checks for newly launched processes.
             if (_sessions.Values.Any(session => !ProcessTermination.HasExitedOrUnavailable(session.Process) &&
-                    !live.Any(item => item.MountId == session.Definition.Id.Value))) return false;
+                    !live.Any(item => item.MountId == session.Definition.Id.Value))) return Reject("A live drive has no matching ownership record.");
 
             var metadataScopes = new HashSet<string>(StringComparer.Ordinal);
             var dataScopes = new HashSet<string>(StringComparer.Ordinal);
@@ -41,12 +37,14 @@ public sealed partial class RcloneMountCoordinator
                     OwnedStorageMayOverlap(new MountId(owner.MountId), owner.Source, entry.StorageScope) ||
                     !_sessions.TryGetValue(new MountId(owner.MountId), out var session) || session.Stopping ||
                     ProcessTermination.HasExitedOrUnavailable(session.Process) || Owned(session) != owner ||
-                    session.Control is null || session.LastTransfers is not { } observed) return false;
+                    session.Control is null || session.LastTransfers is not { } observed)
+                    return Reject("A live drive's cache could not be verified as separate.");
                 if (!observed.UsesDiskCache) continue;
 
                 var recorded = _recovery.Find(session.Definition.Id);
                 if (recorded is null || observed.MetadataPath is not { } path || recorded.MetadataPath != path ||
-                    !MountRecoveryStore.Matches(recorded, session.Definition)) return false;
+                    !MountRecoveryStore.Matches(recorded, session.Definition))
+                    return Reject("A live drive does not have a matching cache location.");
 
                 // rclone reported the physical cache path on the original session.
                 // Keep its durable record and never traverse or change its tree.
@@ -62,32 +60,60 @@ public sealed partial class RcloneMountCoordinator
                 // whose Windows spelling is unambiguous. Check the whole namespace
                 // so every possible subdirectory of this drive is proven empty.
                 if (!_connectionEndpoints.TryGetValue(definition.Id, out var endpoint) || !endpoint.IsDirectWebDav ||
-                    !IsPlainCacheNamespace(definition.RemoteName)) return false;
+                    !IsPlainCacheNamespace(definition.RemoteName)) return Reject("The current drive's cache namespace is ambiguous.");
                 var targetNamespace = GetRecordedRecoveryCachePaths(
                     Path.Combine(_paths.Cache, "vfsMeta", definition.RemoteName), _paths.Cache).Metadata;
-                if (metadataScopes.Any(scope => CachePathsMayOverlap(scope, targetNamespace))) return false;
+                if (metadataScopes.Any(scope => CachePathsMayOverlap(scope, targetNamespace)))
+                    return Reject("The current drive shares a cache namespace with a live drive.");
             }
 
-            if (HasUnverifiedCacheFiles(Path.Combine(_paths.Cache, "vfsMeta"), null, inspection, metadataScopes) ||
-                HasUnverifiedCacheFiles(Path.Combine(_paths.Cache, "vfs"), null, inspection, dataScopes)) return false;
-
-            // Keep the older record for support without manufacturing file
-            // backups or allowing its configuration to affect another drive.
-            var retired = Path.Combine(_paths.Cache, "retired-records");
-            ManagedDataPath.ValidateAncestors(retired);
-            Directory.CreateDirectory(retired);
-            var record = Path.Combine(retired, $"{entry.MountId:N}-{Guid.NewGuid():N}.json");
-            await using (var stream = new FileStream(record, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                4096, FileOptions.Asynchronous | FileOptions.WriteThrough))
+            var ownedScopes = metadataScopes.Concat(dataScopes).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            for (var attempt = 0; attempt < 2; attempt++)
             {
-                await JsonSerializer.SerializeAsync(stream, entry, cancellationToken: inspection).ConfigureAwait(false);
-                stream.Flush(flushToDisk: true);
+                var isCurrent = _recordedCacheInspection.WatchRecoveryScope(entry, ownedScopes);
+                if (isCurrent is null) return Reject("Windows could not watch the cache during inspection.");
+                if (HasUnverifiedCacheFiles(Path.Combine(_paths.Cache, "vfsMeta"), null, inspection, metadataScopes) ||
+                    HasUnverifiedCacheFiles(Path.Combine(_paths.Cache, "vfs"), null, inspection, dataScopes))
+                    return Reject("The cache contains files that could not be assigned to a verified drive.");
+                if (isCurrent()) return new(entry, historical, live, isCurrent);
             }
-            await _recovery.RemoveAsync(definition.Id, inspection).ConfigureAwait(false);
-            return true;
+            return Reject("The cache changed during inspection.");
         }
-        catch (Exception exception) when (Expected(exception)) { return false; }
+        catch (Exception exception) when (Expected(exception))
+        {
+            _diagnostics.Exception("cache.unlocated_inspection_failed", exception);
+            return null;
+        }
+
+        UnlocatedCacheProof? Reject(string reason)
+        {
+            _diagnostics.Information("cache.unlocated_inspection_blocked", reason);
+            return null;
+        }
     }
+
+    // The caller holds the account write lease and launch gate at commit.
+    private async Task<bool> RetireUnlocatedCacheAsync(UnlocatedCacheProof proof, CancellationToken token)
+    {
+        var owned = await _ownership.LoadAsync(token).ConfigureAwait(false);
+        var live = owned.Where(item => !MountOwnershipStore.IsDefinitelyGone(item));
+        if (!proof.LiveOwners.ToHashSet().SetEquals(live) ||
+            HasUnverifiedMountConflict(proof.Historical, proof.Entry.StorageScope) ||
+            _recovery.Find(proof.Historical.Id) != proof.Entry || !proof.IsCurrent()) return false;
+
+        // Retain the latest retired record for each drive for support.
+        var retired = Path.Combine(_paths.Cache, "retired-records");
+        ManagedDataPath.ValidateAncestors(retired);
+        Directory.CreateDirectory(retired);
+        await CacheRecoveryManifest.WriteAsync(Path.Combine(retired, $"{proof.Entry.MountId:N}.json"), proof.Entry, token)
+            .ConfigureAwait(false);
+        await _recovery.RemoveAsync(proof.Historical.Id, token).ConfigureAwait(false);
+        _recordedCacheInspection.Forget(proof.Historical.Id);
+        return true;
+    }
+
+    private sealed record UnlocatedCacheProof(MountRecoveryEntry Entry, MountDefinition Historical,
+        OwnedMount[] LiveOwners, Func<bool> IsCurrent);
 
     private static bool IsPlainCacheNamespace(string name)
     {

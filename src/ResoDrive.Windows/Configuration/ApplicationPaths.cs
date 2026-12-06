@@ -30,6 +30,7 @@ public sealed class ApplicationPaths
         Logs = Path.Combine(Root, "logs");
         UiLogFile = Path.Combine(Logs, "resodrive-ui.log");
         Cache = Path.Combine(Root, "cache");
+        RecoveryBackups = Path.Combine(Root, "recovery-backups");
         ManagedSyncRoot = Path.Combine(Root, "managed-sync");
         Components = Path.Combine(Root, "components");
         Updates = Path.Combine(Root, "updates");
@@ -50,6 +51,7 @@ public sealed class ApplicationPaths
     public string Logs { get; }
     public string UiLogFile { get; }
     public string Cache { get; }
+    public string RecoveryBackups { get; }
     public string ManagedSyncRoot { get; }
     public string Components { get; }
     public string Updates { get; }
