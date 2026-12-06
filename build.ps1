@@ -5,10 +5,49 @@ param(
     [ValidateSet('Debug', 'Release')]
     [string] $Configuration = 'Release',
 
-    [bool] $BuildMsi = $true
+    [bool] $BuildMsi = $true,
+
+    [ValidatePattern('^[0-9a-fA-F]{40}$')]
+    [string] $SigningCertificateThumbprint,
+
+    [uri] $TimestampServer = 'http://timestamp.digicert.com'
 )
 
 $ErrorActionPreference = 'Stop'
+$signTool = $null
+if ($SigningCertificateThumbprint) {
+    $certificate = Get-Item -LiteralPath "Cert:\CurrentUser\My\$SigningCertificateThumbprint"
+    if (-not $certificate.HasPrivateKey -or $certificate.NotBefore -gt (Get-Date) -or $certificate.NotAfter -le (Get-Date)) {
+        throw 'The requested signing certificate needs a private key and must be within its validity period.'
+    }
+    if (-not $TimestampServer.IsAbsoluteUri -or $TimestampServer.Scheme -notin @('http', 'https')) {
+        throw 'The signing timestamp server must be an absolute HTTP or HTTPS URL.'
+    }
+    $signTool = (Get-Command signtool.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if (-not $signTool) {
+        $sdkBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+        $signTool = Get-ChildItem -Path (Join-Path $sdkBin '*\x64\signtool.exe') -File -ErrorAction SilentlyContinue |
+            Sort-Object { [version] $_.Directory.Parent.Name } -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+    }
+    if (-not $signTool) { throw 'SignTool.exe is required to sign a release. Use the Windows SDK signing tools.' }
+}
+
+function Assert-ReleaseSignature([string] $Path) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid' -or
+        $signature.SignerCertificate.Thumbprint -ne $SigningCertificateThumbprint -or
+        $null -eq $signature.TimeStamperCertificate) {
+        throw "Signature verification failed for '$Path'. Expected a trusted signature from the selected certificate and a timestamp. Windows reported $($signature.Status)."
+    }
+}
+
+function Sign-ReleaseFile([string] $Path) {
+    & $signTool sign /sha1 $SigningCertificateThumbprint /fd SHA256 /tr $TimestampServer.AbsoluteUri /td SHA256 $Path
+    if ($LASTEXITCODE -ne 0) { throw "Signing or timestamping failed for '$Path' with exit code $LASTEXITCODE." }
+    Assert-ReleaseSignature $Path
+}
+
 $projectRoot = $PSScriptRoot
 $artifactRoot = Join-Path $projectRoot "artifacts\$Runtime"
 $stageRoot = Join-Path $artifactRoot '.stage'
@@ -117,6 +156,8 @@ New-Item -ItemType Directory -Path $packageOutput -Force | Out-Null
 Get-ChildItem -LiteralPath $appOutput -File |
     Where-Object { $_.Extension -ne '.pdb' -and $_.Name -ne 'packages.lock.json' } |
     Copy-Item -Destination $packageOutput -Force
+$publishedApp = Join-Path $packageOutput "$executableBaseName.exe"
+if ($signTool) { Sign-ReleaseFile $publishedApp }
 Copy-Item -LiteralPath (Join-Path $projectRoot 'profiles.sample.json') -Destination $packageOutput -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'README.md') -Destination $packageOutput -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'CHANGELOG.md') -Destination $packageOutput -Force
@@ -130,13 +171,22 @@ Get-ChildItem -LiteralPath $packageOutput -File |
 
 if ($BuildMsi) {
     $nativeOutput = Join-Path $stageRoot 'installer-actions'
+    $policyScript = Join-Path $projectRoot 'installer\CetPolicy.ps1'
+    if ($signTool) {
+        $stagedPolicyScript = Join-Path $stageRoot 'CetPolicy.ps1'
+        Copy-Item -LiteralPath $policyScript -Destination $stagedPolicyScript
+        Sign-ReleaseFile $stagedPolicyScript
+        $policyScript = $stagedPolicyScript
+    }
     & (Join-Path $projectRoot 'native\ResoDrive.InstallerActions\build.ps1') `
-        -ApplicationPath (Join-Path $packageOutput "$executableBaseName.exe") `
-        -OutputDirectory $nativeOutput
+        -ApplicationPath $publishedApp `
+        -OutputDirectory $nativeOutput `
+        -PolicyScriptPath $policyScript
     $installationActions = Join-Path $nativeOutput 'ResoDrive.InstallerActions.dll'
     if (-not (Test-Path -LiteralPath $installationActions -PathType Leaf)) {
         throw 'The native installer actions DLL was not produced.'
     }
+    if ($signTool) { Sign-ReleaseFile $installationActions }
     dotnet build (Join-Path $projectRoot 'installer\ResoDrive.Installer.wixproj') `
         --configuration $Configuration `
         --no-restore `
@@ -192,12 +242,14 @@ if ($BuildMsi) {
         throw "MSI validation found rclone.exe, which must remain an app-managed per-user component."
     }
 
+    if ($signTool) { Sign-ReleaseFile $builtMsi }
     Copy-Item -LiteralPath $builtMsi -Destination $msiOutput -Force
     $msiHash = (Get-FileHash -LiteralPath $msiOutput -Algorithm SHA256).Hash.ToLowerInvariant()
     "$msiHash  $(Split-Path -Leaf $msiOutput)" |
         Set-Content -LiteralPath $msiChecksumOutput -Encoding ascii
 
-    dotnet build (Join-Path $projectRoot 'installer\ResoDrive.Bootstrapper.wixproj') `
+    $bootstrapperProject = Join-Path $projectRoot 'installer\ResoDrive.Bootstrapper.wixproj'
+    dotnet build $bootstrapperProject `
         --configuration $Configuration `
         --no-restore `
         --output $bootstrapperOutput `
@@ -218,6 +270,20 @@ if ($BuildMsi) {
     $builtSetup = Join-Path $bootstrapperOutput "$executableBaseName-$Runtime-$releaseVersion-setup.exe"
     if (-not (Test-Path -LiteralPath $builtSetup -PathType Leaf)) {
         throw "The setup bundle build did not produce '$builtSetup'."
+    }
+    if ($signTool) {
+        $wixBin = dotnet msbuild $bootstrapperProject -nologo -getProperty:WixBinDir
+        if ($LASTEXITCODE -ne 0 -or -not $wixBin) { throw 'Could not locate the restored WiX toolset.' }
+        $wix = Join-Path $wixBin 'wix.dll'
+        $engine = Join-Path $bootstrapperOutput 'BurnEngine.exe'
+        $signedSetup = Join-Path $bootstrapperOutput 'SignedSetup.exe'
+        dotnet $wix burn detach $builtSetup -engine $engine
+        if ($LASTEXITCODE -ne 0) { throw 'Could not extract the Burn engine for signing.' }
+        Sign-ReleaseFile $engine
+        dotnet $wix burn reattach $builtSetup -engine $engine -o $signedSetup
+        if ($LASTEXITCODE -ne 0) { throw 'Could not reattach the signed Burn engine.' }
+        Sign-ReleaseFile $signedSetup
+        $builtSetup = $signedSetup
     }
     Copy-Item -LiteralPath $builtSetup -Destination $setupOutput -Force
     $setupHash = (Get-FileHash -LiteralPath $setupOutput -Algorithm SHA256).Hash.ToLowerInvariant()

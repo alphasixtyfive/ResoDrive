@@ -53,7 +53,8 @@ public repository before publishing.
    then uploads an Actions artifact named `resodrive-<tag>` containing the
    versioned ZIP, MSI, setup executable, SHA-256 files, and stable
    `ResoDrive-Setup.exe` download. It creates no GitHub release or draft.
-6. Download that successful tagged run's artifact and verify all eight files and
+6. Use the successful tagged run's artifact for an unsigned release or the
+   [signed workflow artifact from the same tag](#internal-signing). Verify all eight files and
    their SHA-256 sidecars. Record the run, tag, commit and package hashes. Complete the
    desktop UAC and actual prior-version updater checks using those exact assets.
    Record installer outcome, installed commit and preservation of account data.
@@ -146,11 +147,9 @@ an older cached MSI helper is outside the new wrapper's control.
 
 ## Signing
 
-Current local packages include SHA-256 sidecars but are not Authenticode signed.
-Before broad distribution, configure a protected CI signing identity and sign the
-executables, MSI, and setup bundle before release publication. Never place a signing certificate
-or password in the repository; use GitHub environment secrets or an external
-key-signing service.
+The build adds SHA-256 checksums to all packages. Supplying a signing certificate
+also applies timestamped Authenticode signatures to the app and installer.
+Keep the private key in the signing account or an approved signing service.
 
 ### Signing options
 
@@ -214,3 +213,38 @@ for the WinFsp driver. See [Microsoft's MSIX compatibility guidance](https://lea
 For managed PCs, IT can distribute trust for a dedicated internal signing
 certificate through the organization's existing policy. This trust applies on
 the managed devices where IT deploys it. See [Microsoft's signing options](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options).
+
+### Internal signing
+
+Use a dedicated code signing certificate in the signing account's
+`CurrentUser\My` store. IT deploys only the public trust material through managed
+Windows policy and verifies its fingerprint through an independent channel.
+Use the same signer for successive releases. The signing PC must trust its
+certificate chain so the build can verify each timestamped signature.
+
+On a signing PC with the Windows SDK signing tools, build from the release tag:
+
+```powershell
+./build.ps1 -SigningCertificateThumbprint '<internal certificate thumbprint>'
+```
+
+The build uses an RFC 3161 timestamp server. IT can supply its own endpoint with
+`-TimestampServer`.
+
+For hosted release acceptance, configure GitHub's `internal-signing`
+environment with restricted release tags and required review. When the owner
+approves hosting the signing key there, add the base64-encoded encrypted PFX
+as `RESODRIVE_SIGNING_PFX_BASE64`, its password as
+`RESODRIVE_SIGNING_PFX_PASSWORD`, and the expected certificate thumbprint
+as the environment variable `RESODRIVE_SIGNING_THUMBPRINT`. The PFX contains
+one dedicated self-signed code signing certificate with CA usage disabled.
+Manually run the Release workflow from the matching tag. It signs and exercises
+the exact packages on the disposable runner, then produces the
+`resodrive-<tag>-internal-signed` artifact. The signing key is removed before
+the installer acceptance steps. Complete the desktop checks on those same eight
+files and publish them at the usual GitHub release location.
+
+For the first transition, test a manual signed Setup on one managed PC after
+IT deploys trust, then verify a signed to signed in-app update. Windows may
+still require administrator consent. Signatures from this internal certificate
+are trusted only on computers configured to trust it.
