@@ -14,7 +14,7 @@ internal sealed record MountUploadObservation(VfsTransferStatus? Current, VfsTra
         !HasKnownWork(Current) && !HasKnownWork(LastKnown);
 
     private static bool HasKnownWork(VfsTransferStatus? status) =>
-        status is { Queued: > 0 } or { Uploading: > 0 } or { Dirty: > 0 } or { Errors: > 0 } or { OutOfSpace: true };
+        status is { Queued: > 0 } or { Uploading: > 0 } or { Dirty: > 0 } or { Errors: > 0 } or { OutOfSpace: true } or { HasUnpairedCacheData: true };
     internal MountUploadObservation DuringCacheChange() => this with
     {
         Current = Current?.NeedsAttention == true ? Current : null,
@@ -24,7 +24,8 @@ internal sealed record MountUploadObservation(VfsTransferStatus? Current, VfsTra
     };
     // Losing contact with rclone must not clear an earlier warning about local work.
     public bool BlocksStop => Checking || Current is null || Current.NeedsAttention;
-    public bool HasCacheError => CacheMetadataInvalid || (Current ?? LastKnown) is { Errors: > 0 } or { OutOfSpace: true };
+    public bool HasCacheError => CacheMetadataInvalid ||
+        (Current ?? LastKnown) is { Errors: > 0 } or { OutOfSpace: true } or { HasUnpairedCacheData: true };
     public string Description => CacheMetadataInvalid ? "Cache metadata needs attention. Open details to back up and recheck" : Checking ? "Checking uploads. Close open documents and wait for confirmation" : Current?.Description ?? (LastKnown?.NeedsAttention == true
         ? "Upload status unavailable. Last check: " + LastKnown.Description
         : "Upload status unavailable");

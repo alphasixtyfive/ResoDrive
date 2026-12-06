@@ -117,6 +117,7 @@ public sealed class CacheEntryRecoveryTests : IDisposable
     [Theory]
     [InlineData("{\"Dirty\":true,\"Size\":4}")]
     [InlineData("{\"Dirty\":false,\"Size\":3}")]
+    [InlineData("{\"Dirty\":true,\"Dirty\":false,\"Size\":4}")]
     [InlineData(OriginalMetadata)]
     public async Task StillDirtyMalformedOrWrongSizeMetadataCannotBeDeclaredRepaired(string afterRead)
     {

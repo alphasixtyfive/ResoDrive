@@ -8,28 +8,53 @@ public sealed class MountCacheWatcherTests : IDisposable
     private readonly string _cacheRoot = Directory.CreateTempSubdirectory("resodrive-cache-watcher-").FullName;
 
     [Fact]
-    public async Task WatchesMetadataWithoutReceivingCachedFileWrites()
+    public async Task WatchesDataNamesAndMetadataWritesForTheSameScope()
     {
         var changes = Channel.CreateUnbounded<string?>();
         using var watcher = new MountCacheWatcher(_cacheRoot, (path, _) => changes.Writer.TryWrite(path));
         Assert.True(watcher.IsWatching);
         var data = Path.Combine(_cacheRoot, "vfs", "remote");
         Directory.CreateDirectory(data);
-        await File.WriteAllTextAsync(Path.Combine(data, "large-file"), "cached contents");
-
-        var metadata = Path.Combine(_cacheRoot, "vfsMeta", "remote");
-        Directory.CreateDirectory(metadata);
-        var file = Path.Combine(metadata, "large-file");
-        await File.WriteAllTextAsync(file, """{"Dirty":true,"Size":15}""");
-
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        string? observed;
-        do
-        {
-            observed = await changes.Reader.ReadAsync(deadline.Token);
-            if (observed is not null)
-                Assert.StartsWith(Path.Combine(_cacheRoot, "vfsMeta") + Path.DirectorySeparatorChar, observed, StringComparison.OrdinalIgnoreCase);
-        } while (!string.Equals(file, observed, StringComparison.OrdinalIgnoreCase));
+        var dataFile = Path.Combine(data, "large-file");
+        var metadataDirectory = Path.Combine(_cacheRoot, "vfsMeta", "remote");
+        var metadataFile = Path.Combine(metadataDirectory, "large-file");
+        await File.WriteAllTextAsync(dataFile, "cached contents", deadline.Token);
+        await WaitForFileAsync(changes.Reader, metadataFile, deadline.Token);
+
+        // The rename comes from the same watcher after the payload write. The
+        // renamed entry has a distinct path, so a write event would expose itself here.
+        await File.AppendAllTextAsync(dataFile, " appended", deadline.Token);
+        var renamed = Path.Combine(data, "renamed");
+        File.Move(dataFile, renamed);
+        var renamedMetadata = Path.Combine(metadataDirectory, "renamed");
+        Assert.Equal(renamedMetadata, await changes.Reader.ReadAsync(deadline.Token));
+
+        Directory.CreateDirectory(metadataDirectory);
+        await File.WriteAllTextAsync(metadataFile, """{"Dirty":true,"Size":15}""", deadline.Token);
+        await WaitForFileAsync(changes.Reader, metadataFile, deadline.Token);
+        while (changes.Reader.TryRead(out _)) { }
+        await File.WriteAllTextAsync(metadataFile, """{"Dirty":false,"Size":15}""", deadline.Token);
+        await WaitForFileAsync(changes.Reader, metadataFile, deadline.Token);
+    }
+
+    [Fact]
+    public async Task ReattachesAfterDataDirectoryIsReplaced()
+    {
+        var changes = Channel.CreateUnbounded<string?>();
+        using var watcher = new MountCacheWatcher(_cacheRoot, (path, _) => changes.Writer.TryWrite(path));
+        Assert.True(changes.Reader.TryRead(out _));
+        var data = Path.Combine(_cacheRoot, "vfs");
+        Directory.Move(data, Path.Combine(_cacheRoot, "old-data"));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Assert.Null(await changes.Reader.ReadAsync(deadline.Token));
+        Assert.False(watcher.EnsureWatching());
+
+        Directory.CreateDirectory(data);
+        Assert.Null(await changes.Reader.ReadAsync(deadline.Token));
+        Assert.True(watcher.EnsureWatching());
+        await File.WriteAllTextAsync(Path.Combine(data, "unpaired"), "cached contents", deadline.Token);
+        await WaitForFileAsync(changes.Reader, Path.Combine(_cacheRoot, "vfsMeta", "unpaired"), deadline.Token);
     }
 
     [Fact]

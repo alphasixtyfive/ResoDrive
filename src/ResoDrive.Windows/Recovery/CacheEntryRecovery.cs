@@ -105,7 +105,7 @@ internal static class CacheEntryRecovery
         {
             try
             {
-                using var document = JsonDocument.Parse(await File.ReadAllBytesAsync(metadata, token).ConfigureAwait(false));
+                using var document = DirtyCacheReader.ParseMetadata(await File.ReadAllBytesAsync(metadata, token).ConfigureAwait(false));
                 if (document.RootElement.ValueKind == JsonValueKind.Object &&
                     document.RootElement.TryGetProperty("Dirty", out var dirty))
                 {

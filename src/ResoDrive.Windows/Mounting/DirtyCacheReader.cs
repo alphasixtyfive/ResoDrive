@@ -15,6 +15,7 @@ internal sealed record DirtyCacheStatus(string? MetadataPath, IReadOnlyList<Moun
 {
     internal static DirtyCacheStatus Empty { get; } = new(null, []);
     internal bool SawMetadata { get; init; }
+    internal bool HasUnpairedData { get; init; }
 }
 
 internal static class DirtyCacheReader
@@ -36,17 +37,19 @@ internal static class DirtyCacheReader
 
     internal static DirtyCacheStatus ReadScope(string path, long engineFiles, string cacheRoot, CancellationToken token)
     {
-        if (ManagedDataPath.Attributes(path) is null)
-        {
-            if (engineFiles != 0)
-                throw new IOException("Cache metadata is unavailable.");
-            return new(path, []);
-        }
-        return Read(path, cacheRoot, token);
+        var (metadata, data) = RcloneCacheScope.GetPaths(path, cacheRoot);
+        var status = ManagedDataPath.Attributes(metadata) is null
+            ? new DirtyCacheStatus(metadata, []) : Read(metadata, cacheRoot, token, retryLiveWrites: true);
+        if (status.Files.Count != 0) return status;
+        if (RcloneCacheScope.HasUnverifiedFiles(data, metadata, token))
+            return status with { HasUnpairedData = true };
+        if (engineFiles != 0 && ManagedDataPath.Attributes(metadata) is null)
+            throw new IOException("Cache metadata is unavailable.");
+        return status;
     }
 
     internal static DirtyCacheStatus Read(string metadataPath, string cacheRoot, CancellationToken token,
-        Action<CacheMetadataException>? reportMalformed = null, bool stopAtFirstDirty = false)
+        Action<CacheMetadataException>? reportMalformed = null, bool stopAtFirstDirty = false, bool retryLiveWrites = false)
     {
         var root = ValidatePath(metadataPath, cacheRoot);
         var directories = new Stack<string>();
@@ -70,7 +73,8 @@ internal static class DirtyCacheReader
                 try
                 {
                     sawMetadata = true;
-                    if (ReadFile(root, entry, token) is not { } dirty) continue;
+                    var entryStatus = retryLiveWrites ? ReadLiveFile(root, entry, token) : ReadFile(root, entry, token);
+                    if (entryStatus is not { } dirty) continue;
                     files.Add(dirty);
                     if (stopAtFirstDirty) return new(root, files) { SawMetadata = true };
                 }
@@ -83,6 +87,18 @@ internal static class DirtyCacheReader
             }
         }
         return new(root, files) { SawMetadata = sawMetadata };
+    }
+
+    private static MountUploadFile? ReadLiveFile(string root, string entry, CancellationToken token)
+    {
+        try { return ReadFile(root, entry, token); }
+        catch (JsonException)
+        {
+            // rclone truncates and rewrites the metadata in place. A second
+            // failed read is needed before reporting damage in a live cache.
+            if (token.WaitHandle.WaitOne(TimeSpan.FromMilliseconds(150))) token.ThrowIfCancellationRequested();
+            return ReadFile(root, entry, token);
+        }
     }
 
     private static MountUploadFile? ReadFile(string root, string entry, CancellationToken token)
@@ -103,7 +119,7 @@ internal static class DirtyCacheReader
                 count += read;
             } while (count < length);
             if (count != length) throw new IOException("Cache metadata changed during inspection.");
-            using var document = JsonDocument.Parse(buffer.AsMemory(0, count));
+            using var document = ParseMetadata(buffer.AsMemory(0, count));
             if (document.RootElement.ValueKind != JsonValueKind.Object ||
                 !document.RootElement.TryGetProperty("Dirty", out var dirty) || dirty.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
                 throw new JsonException("Incomplete cache metadata.");
@@ -116,6 +132,9 @@ internal static class DirtyCacheReader
         }
         finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
+
+    internal static JsonDocument ParseMetadata(ReadOnlyMemory<byte> bytes) =>
+        JsonDocument.Parse(bytes, new JsonDocumentOptions { AllowDuplicateProperties = false });
 
     internal static string ValidatePath(string metadataPath, string cacheRoot)
     {

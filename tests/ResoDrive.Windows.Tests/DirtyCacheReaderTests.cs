@@ -61,6 +61,13 @@ public sealed class DirtyCacheReaderTests : IDisposable
     }
 
     [Fact]
+    public void AConflictingDirtyPropertyCannotOverridePendingWork()
+    {
+        File.WriteAllText(Path.Combine(Metadata, "file.txt"), """{"Dirty":true,"Size":1,"Dirty":false}""");
+        Assert.Throws<CacheMetadataException>(() => DirtyCacheReader.Read(Metadata, Cache, CancellationToken.None));
+    }
+
+    [Fact]
     public void RejectsCacheEscapeAndSiblingPrefix()
     {
         Assert.Throws<IOException>(() => DirtyCacheReader.ValidatePath(_root, Cache));

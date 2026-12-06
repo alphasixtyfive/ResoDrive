@@ -111,7 +111,7 @@ public sealed partial class RcloneMountCoordinator
         var issue = await CheckPreviousControlAsync(owner, identity, control, preflight).ConfigureAwait(false);
         if (issue is not null) return ExitOrIssue(identity, issue);
 
-        var expected = GetRecordedRecoveryCachePaths(entry.MetadataPath!, _paths.Cache);
+        var expected = RcloneCacheScope.GetPaths(entry.MetadataPath!, _paths.Cache);
         var proof = await _recordedCacheInspection.CheckRecoveryAsync(entry, preflight).ConfigureAwait(false);
         if (proof is null)
             return PreviousCacheUnverified("ResoDrive is still checking the previous drive's cache. Try recovery again once the check has finished.");

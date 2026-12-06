@@ -61,7 +61,7 @@ public sealed partial class RcloneMountCoordinator
                 // so every possible subdirectory of this drive is proven empty.
                 if (!_connectionEndpoints.TryGetValue(definition.Id, out var endpoint) || !endpoint.IsDirectWebDav ||
                     !IsPlainCacheNamespace(definition.RemoteName)) return Reject("The current drive's cache namespace is ambiguous.");
-                var targetNamespace = GetRecordedRecoveryCachePaths(
+                var targetNamespace = RcloneCacheScope.GetPaths(
                     Path.Combine(_paths.Cache, "vfsMeta", definition.RemoteName), _paths.Cache).Metadata;
                 if (metadataScopes.Any(scope => CachePathsMayOverlap(scope, targetNamespace)))
                     return Reject("The current drive shares a cache namespace with a live drive.");
@@ -72,8 +72,8 @@ public sealed partial class RcloneMountCoordinator
             {
                 var isCurrent = _recordedCacheInspection.WatchRecoveryScope(entry, ownedScopes);
                 if (isCurrent is null) return Reject("Windows could not watch the cache during inspection.");
-                if (HasUnverifiedCacheFiles(Path.Combine(_paths.Cache, "vfsMeta"), null, inspection, metadataScopes) ||
-                    HasUnverifiedCacheFiles(Path.Combine(_paths.Cache, "vfs"), null, inspection, dataScopes))
+                if (RcloneCacheScope.HasUnverifiedFiles(Path.Combine(_paths.Cache, "vfsMeta"), null, inspection, metadataScopes) ||
+                    RcloneCacheScope.HasUnverifiedFiles(Path.Combine(_paths.Cache, "vfs"), null, inspection, dataScopes))
                     return Reject("The cache contains files that could not be assigned to a verified drive.");
                 if (isCurrent()) return new(entry, historical, live, isCurrent);
             }

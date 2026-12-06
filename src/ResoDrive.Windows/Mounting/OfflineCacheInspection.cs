@@ -98,7 +98,7 @@ public sealed class OfflineCacheInspection(ApplicationPaths paths) : IDisposable
 
     private ScopeObservation? ObserveRecoveryScope(MountRecoveryEntry entry, HashSet<string>? ownedScopes = null)
     {
-        var scope = entry.MetadataPath is { } path ? RcloneMountCoordinator.GetRecordedRecoveryCachePaths(path, paths.Cache)
+        var scope = entry.MetadataPath is { } path ? RcloneCacheScope.GetPaths(path, paths.Cache)
             : (Metadata: Path.Combine(paths.Cache, "vfsMeta"), Data: Path.Combine(paths.Cache, "vfs"));
         lock (_gate)
         {

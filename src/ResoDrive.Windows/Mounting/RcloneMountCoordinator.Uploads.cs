@@ -110,7 +110,7 @@ public sealed partial class RcloneMountCoordinator
 
     private async Task RefreshHealthAsync(Session session, CancellationToken cancellationToken)
     {
-        // Idle cache trees need not be walked every second. A metadata watcher event
+        // Idle cache trees need not be walked every second. A cache watcher event
         // immediately invalidates this shortcut; active or uncertain work still polls
         // every tick. Five seconds stays inside the host's ten-second safety horizon.
         if (_snapshots.TryGetValue(session.Definition.Id, out var recent) &&
@@ -171,7 +171,8 @@ public sealed partial class RcloneMountCoordinator
                 : new VfsStatusObservation(null);
             var current = observation.Status;
             if (current is not null) Volatile.Write(ref session.ObservedMetadataPath, current.MetadataPath);
-            if (observation.Checking)
+            var cacheChanged = generation != Volatile.Read(ref session.CacheGeneration) || watcherEpoch != _cacheWatcher.ActiveEpoch;
+            if (observation.Checking || observation.MetadataError is not null && cacheChanged)
             {
                 // Preserve the last verified dirty count while the current
                 // observation can report only the fresh engine counters.
@@ -182,7 +183,7 @@ public sealed partial class RcloneMountCoordinator
                     Generation = generation,
                     WatcherEpoch = watcherEpoch,
                     CacheMetadataInvalid = session.CacheMetadataInvalid,
-                    WaitingForCacheScan = watcherEpoch is not null && watcherEpoch == _cacheWatcher.ActiveEpoch,
+                    WaitingForCacheScan = watcherEpoch is not null && !cacheChanged,
                 };
             }
             if (observation.MetadataError is not null) session.CacheMetadataInvalid = true;

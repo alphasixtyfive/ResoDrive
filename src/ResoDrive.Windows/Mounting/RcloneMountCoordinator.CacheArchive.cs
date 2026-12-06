@@ -199,7 +199,7 @@ public sealed partial class RcloneMountCoordinator
 
     private (string Metadata, string Data) GetArchiveSourcePaths(MountRecoveryEntry entry, string metadataPath)
     {
-        var (metadata, data) = GetRecordedRecoveryCachePaths(metadataPath, _paths.Cache);
+        var (metadata, data) = RcloneCacheScope.GetPaths(metadataPath, _paths.Cache);
         var separator = entry.Source.IndexOf(':');
         if (separator <= 0) throw new IOException("ResoDrive could not identify the cached drive safely.");
         var remote = entry.Source[..separator];

@@ -71,6 +71,28 @@ public sealed class VfsControlIntegrationTests
             Assert.Contains("HTTP 401", rejected, StringComparison.Ordinal);
             Assert.Contains("different process ID",
                 await VfsStatusReader.VerifyControlProcessAsync(control with { ProcessId = process.Id + 1 }, deadline.Token), StringComparison.Ordinal);
+            if (cacheMode == "full" && !recoverMetadata)
+            {
+                using var handler = new System.Net.Http.SocketsHttpHandler { UseProxy = false };
+                using var client = new System.Net.Http.HttpClient(handler);
+                var webDav = await webDavAddress.Task.WaitAsync(deadline.Token);
+                const string filename = "pending upload.txt";
+                const string contents = "real rclone queued writeback";
+                using var payload = new System.Net.Http.StringContent(contents);
+                using var response = await client.PutAsync($"http://{webDav}/{Uri.EscapeDataString(filename)}", payload, deadline.Token);
+                response.EnsureSuccessStatusCode();
+
+                var queued = await VfsStatusReader.ReadAsync(endpoint, "fixture", password, cache, process.Id, deadline.Token);
+                Assert.NotNull(queued);
+                Assert.True(queued.NeedsAttention);
+                Assert.Contains(queued.Files, file => file.RelativePath == filename);
+                do
+                {
+                    await Task.Delay(100, deadline.Token);
+                    status = await VfsStatusReader.ReadAsync(endpoint, "fixture", password, cache, process.Id, deadline.Token);
+                } while (status is null || status.NeedsAttention);
+                Assert.Equal(contents, await File.ReadAllTextAsync(Path.Combine(data, filename), deadline.Token));
+            }
             if (recoverMetadata)
             {
                 using var handler = new System.Net.Http.SocketsHttpHandler { UseProxy = false };
@@ -103,6 +125,22 @@ public sealed class VfsControlIntegrationTests
                 Assert.NotNull(repaired.Status);
                 Assert.False(repaired.Status.NeedsAttention);
                 Assert.Contains("\"Dirty\":false", await File.ReadAllTextAsync(Path.Combine(result.BackupDirectory!, "metadata.original.bin")), StringComparison.Ordinal);
+
+                // A surviving data file can contain local edits even when its metadata is gone.
+                var repairedMetadata = await File.ReadAllBytesAsync(metadata, deadline.Token);
+                File.Delete(metadata);
+                var unpaired = await VfsStatusReader.ReadAsync(endpoint, "fixture", password, cache, process.Id, deadline.Token);
+                Assert.NotNull(unpaired);
+                Assert.True(unpaired.HasUnpairedCacheData);
+                Assert.True(unpaired.NeedsAttention, "The live upload check must protect cached data without metadata.");
+                Assert.Null(unpaired.BytesRemaining);
+                await using (var stream = new FileStream(cached, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var reader = new StreamReader(stream))
+                    Assert.Equal("disposable local data", await reader.ReadToEndAsync(deadline.Token));
+                await File.WriteAllBytesAsync(metadata, repairedMetadata, deadline.Token);
+                var paired = await VfsStatusReader.ReadAsync(endpoint, "fixture", password, cache, process.Id, deadline.Token);
+                Assert.NotNull(paired);
+                Assert.False(paired.NeedsAttention);
             }
             Assert.False(await VfsStatusReader.RequestQuitAsync(endpoint, "fixture", "wrong-password", process.Id, deadline.Token));
             Assert.False(process.HasExited);

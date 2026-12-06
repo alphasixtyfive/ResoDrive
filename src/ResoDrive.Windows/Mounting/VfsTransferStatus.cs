@@ -13,6 +13,7 @@ public sealed record VfsTransferStatus(long Queued, long Uploading, long Errors,
     public IReadOnlyList<MountUploadFile> Files { get; init; } = [];
     public bool DetailsTruncated { get; init; }
     internal bool VerificationIncomplete { get; init; }
+    internal bool HasUnpairedCacheData { get; init; }
     public DateTimeOffset ObservedAt { get; init; } = DateTimeOffset.UtcNow;
     internal string? MetadataPath { get; init; }
     internal bool UsesDiskCache { get; init; } = true;
@@ -23,6 +24,7 @@ public sealed record VfsTransferStatus(long Queued, long Uploading, long Errors,
             ? $"{Errors} cache errors, {Queued} queued, {Uploading} uploading, {Dirty} waiting for close"
             : Queued > 0 || Uploading > 0 || Dirty > 0
                 ? $"{Queued} queued, {Uploading} uploading, {Dirty} waiting for close"
+                : HasUnpairedCacheData ? "Some cached files are missing upload metadata"
                 : VerificationIncomplete ? "The upload list could not be checked completely" : "No queued uploads";
 
     internal static VfsTransferStatus? Parse(string json)
@@ -137,7 +139,7 @@ public sealed record VfsTransferStatus(long Queued, long Uploading, long Errors,
         // aggregate counts even if the detail disappeared; 100% is not acceptance.
         queued = Math.Max(queued + unnamedQueued + unnamedRetrying, baseline.Queued);
         uploading = Math.Max(uploading + unnamedUploading, baseline.Uploading);
-        var incomplete = queue is null || core is null;
+        var incomplete = queue is null || core is null || dirty.HasUnpairedData;
         var hidden = unnamedQueued > 0 || unnamedRetrying > 0 || unnamedUploading > 0;
         var totalKnown = !incomplete && !hidden && all.All(x => x.TotalBytes is not null) &&
             SaturatingSum([queued, uploading, open]) == all.Length;
@@ -153,6 +155,7 @@ public sealed record VfsTransferStatus(long Queued, long Uploading, long Errors,
                 .ThenBy(x => x.RelativePath, StringComparer.Ordinal).Take(MaximumVisibleFiles).ToArray(),
             DetailsTruncated = incomplete || hidden || all.Length > MaximumVisibleFiles,
             VerificationIncomplete = incomplete,
+            HasUnpairedCacheData = dirty.HasUnpairedData,
             MetadataPath = dirty.MetadataPath, ObservedAt = DateTimeOffset.UtcNow, UsesDiskCache = cached
         };
     }
