@@ -262,6 +262,10 @@ try {
         (Test-Path -LiteralPath $logPath) -and
         (Get-Content -LiteralPath $logPath -Raw).Contains('event=startup.window_shown', [StringComparison]::Ordinal)
     } 'cold background startup'
+    if ((Get-Content -LiteralPath $logPath -Raw) -notmatch
+        "event=startup\.wpf_ready pid=$($primary.Id) session=[a-f0-9]{32} detail=`"renderMode=SoftwareOnly`"") {
+        throw 'The primary ResoDrive window did not start with software rendering.'
+    }
 
     # A foreground secondary exits only after the hidden primary restores a visible,
     # startup-ready window and acknowledges that exact request.

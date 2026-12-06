@@ -96,7 +96,8 @@ public partial class App : System.Windows.Application
         base.OnStartup(e);
         ApplyAccessibilityPalette();
         System.Windows.SystemParameters.StaticPropertyChanged += SystemParameters_StaticPropertyChanged;
-        UiDiagnosticLog.Current.Information("startup.wpf_ready");
+        UiDiagnosticLog.Current.Information("startup.wpf_ready",
+            $"renderMode={System.Windows.Media.RenderOptions.ProcessRenderMode}");
         ShutdownMode = System.Windows.ShutdownMode.OnMainWindowClose;
         var mainWindow = new MainWindow(startInBackground);
         mainWindow.StartupReady += (_, _) =>

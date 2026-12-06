@@ -2,6 +2,8 @@ using ResoDrive.Host;
 using ResoDrive.Windows;
 using System.Diagnostics;
 using System.IO;
+using System.Windows.Interop;
+using System.Windows.Media;
 
 namespace ResoDrive.App;
 
@@ -157,6 +159,9 @@ public static class Program
         try
         {
             UiDiagnosticLog.Current.StartSession();
+            // Keep the desktop UI off the hardware rendering path. A display
+            // reset can invalidate WPF's render thread while the host is healthy.
+            RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
             var application = new App();
             application.InitializeComponent();
             return application.Run();

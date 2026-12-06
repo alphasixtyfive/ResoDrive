@@ -1,3 +1,5 @@
+ResoDrive uses software rendering for its window to reduce crashes when Windows resets the graphics system.
+
 When ResoDrive has trouble verifying a previous drive session, open **Log** or the drive details to see which check failed. The messages distinguish Windows access errors, a changed process identity, and problems connecting to rclone.
 
 Recovery retries a temporary process check. If the previous session closes before acknowledging the shutdown request, ResoDrive checks that it has exited and rechecks the cache before mounting the drive.

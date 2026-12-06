@@ -1,6 +1,10 @@
 # Changelog
 
-## [0.3.59] (6 December 2026)
+## [0.3.60] (6 December 2026)
+
+* Use software rendering for the desktop window to reduce WPF crashes during Windows display disruptions.
+
+## [0.3.59] (unpublished verification build)
 
 * Show the reason a previous drive session could not be verified in the Log and drive details.
 * Retry temporary process checks and confirm exit even when rclone closes its connection before answering the shutdown request.
