@@ -20,7 +20,7 @@ public sealed class WorkerQueueTests
         await using var fixture = new Fixture(pendingCache: true);
         await fixture.PrepareOfflineRecoveryAsync();
         var request = new HostRequest("recover-cache", fixture.Definition.Id.Value,
-            ExpectedHostBaseDirectory: AppContext.BaseDirectory);
+            ExpectedHostBaseDirectory: AppContext.BaseDirectory) { CacheRecoveryId = Guid.NewGuid() };
 
         var unconfirmed = await fixture.CommandAsync(request);
 
@@ -31,6 +31,8 @@ public sealed class WorkerQueueTests
         var confirmed = await fixture.CommandAsync(request with { Confirmed = true });
 
         Assert.True(confirmed.Succeeded, confirmed.ErrorMessage);
+        Assert.True(HostProtocol.IsSameBaseDirectory(confirmed.HostBaseDirectory, AppContext.BaseDirectory));
+        Assert.False(confirmed.CacheRecovery!.Completed);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         while (fixture.HasMountOperation)
             await Task.Delay(10, deadline.Token);
@@ -41,12 +43,69 @@ public sealed class WorkerQueueTests
         var archived = Assert.Single(Directory.GetFiles(fixture.CacheArchiveDirectory, "pending.txt", SearchOption.AllDirectories),
             file => Path.GetDirectoryName(file)!.EndsWith("files", StringComparison.OrdinalIgnoreCase));
         Assert.Equal("keep this file", await File.ReadAllTextAsync(archived));
+        var status = await fixture.CommandAsync(request with { Command = "cache-recovery-status" });
+        Assert.True(status.CacheRecovery!.Completed);
+        Assert.True(status.CacheRecovery.Succeeded);
+        Assert.Contains("server is reachable", status.CacheRecovery.Message, StringComparison.Ordinal);
+        Assert.Equal(Path.GetDirectoryName(Path.GetDirectoryName(archived)), status.CacheRecovery.SavedDirectory);
+        var stale = await fixture.CommandAsync(request with { Command = "cache-recovery-status", CacheRecoveryId = Guid.NewGuid() });
+        Assert.Equal("cache.recovery_result_unavailable", stale.ErrorCode);
     }
 
     [Fact]
-    public async Task StopRetiresAConnectionRetryQueuedBehindOtherDrives()
+    public async Task SlowStopPreflightLeavesCommandsForOtherDrivesAvailable()
     {
-        await using var fixture = new Fixture(connectionWait: true);
+        await using var fixture = new Fixture();
+        var other = fixture.Definition with { Id = MountId.New(), DisplayName = "Other drive", RemoteName = "other", Target = new MountTarget.Drive('S') };
+        Assert.True((await fixture.Mounts.ReconcileAsync([fixture.Definition, other])).Succeeded);
+        var gate = (SemaphoreSlim)typeof(RcloneMountCoordinator)
+            .GetMethod("OperationGate", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(fixture.Mounts, [fixture.Definition.Id])!;
+        await gate.WaitAsync();
+        Task<HostResponse> stop;
+        try
+        {
+            stop = fixture.StopDriveAsync();
+            Assert.False(stop.IsCompleted);
+            var start = await fixture.CommandAsync(new HostRequest("start", other.Id.Value,
+                ExpectedHostBaseDirectory: AppContext.BaseDirectory)).WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.True(start.Succeeded, start.ErrorMessage);
+            Assert.False(stop.IsCompleted);
+        }
+        finally { gate.Release(); }
+        Assert.True((await stop.WaitAsync(TimeSpan.FromSeconds(3))).Succeeded);
+    }
+
+    [Fact]
+    public async Task RecoveryResultKeepsSavedFilesWhenTheMountFails()
+    {
+        await using var fixture = new Fixture(pendingCache: true);
+        await fixture.PrepareOfflineRecoveryAsync();
+        fixture.RemoveEngine();
+        var request = new HostRequest("recover-cache", fixture.Definition.Id.Value, Confirmed: true,
+            ExpectedHostBaseDirectory: AppContext.BaseDirectory) { CacheRecoveryId = Guid.NewGuid() };
+
+        Assert.True((await fixture.CommandAsync(request)).Succeeded);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (fixture.HasMountOperation) await Task.Delay(10, deadline.Token);
+        var result = (await fixture.CommandAsync(request with { Command = "cache-recovery-status" })).CacheRecovery!;
+
+        Assert.True(result.Completed);
+        Assert.False(result.Succeeded);
+        Assert.Contains("rclone.exe could not be found", result.Message, StringComparison.Ordinal);
+        Assert.Equal("keep this file", File.ReadAllText(Path.Combine(result.SavedDirectory!, "files", "pending.txt")));
+    }
+
+    [Fact]
+    public async Task StopRetiresAConnectionRetryEvenWithOtherDriveOperations()
+    {
+        var attempts = 0;
+        await using var fixture = new Fixture(probe: async cancellation =>
+        {
+            if (Interlocked.Increment(ref attempts) > 1)
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellation);
+            return false;
+        });
         await fixture.WaitForConnectionAsync();
         var release = Signal();
         var entered = new[] { Signal(), Signal() };
@@ -84,7 +143,7 @@ public sealed class WorkerQueueTests
     {
         var probing = Signal();
         var attempts = 0;
-        await using var fixture = new Fixture(connectionWait: true, async token =>
+        await using var fixture = new Fixture(async token =>
         {
             if (Interlocked.Increment(ref attempts) == 1) return false;
             probing.TrySetResult();
@@ -114,7 +173,7 @@ public sealed class WorkerQueueTests
         var entered = Signal();
         var release = Signal();
         var attempts = 0;
-        await using var fixture = new Fixture(connectionWait: true, async token =>
+        await using var fixture = new Fixture(async token =>
         {
             if (Interlocked.Increment(ref attempts) > 1)
             {
@@ -141,7 +200,8 @@ public sealed class WorkerQueueTests
     [Theory]
     [InlineData("sync:", "mount:")]
     [InlineData("mount:", "sync:")]
-    public async Task LongTransfersAndMountOperationsCannotStarveEachOther(string occupied, string independent)
+    [InlineData("mount:", "mount:")]
+    public async Task LongOperationsCannotStarveAnIndependentDrive(string occupied, string independent)
     {
         await using var fixture = new Fixture();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -172,7 +232,6 @@ public sealed class WorkerQueueTests
     }
 
     [Theory]
-    [InlineData("timeout")]
     [InlineData("failure")]
     [InlineData("exception")]
     [InlineData("cancel")]
@@ -180,46 +239,27 @@ public sealed class WorkerQueueTests
     {
         await using var fixture = new Fixture();
         Assert.True((await fixture.Mounts.ReconcileAsync([fixture.Definition])).Succeeded);
-        var release = Signal();
-        var blockers = new[] { Signal(), Signal() };
-        try
+        using var cancellation = new CancellationTokenSource();
+        if (failure == "cancel") cancellation.Cancel();
+        var ran = false;
+        fixture.Mounts.MarkPending(fixture.Definition.Id, false);
+        Assert.True(fixture.Queue($"mount:{fixture.Definition.Id.Value:N}", _ =>
         {
-            if (failure is "timeout" or "cancel")
-                for (var index = 0; index < 2; index++)
-                {
-                    var entered = blockers[index];
-                    fixture.Queue("mount:" + Guid.NewGuid().ToString("N"), async token =>
-                    {
-                        entered.TrySetResult();
-                        await release.Task.WaitAsync(token);
-                        return Result.Success();
-                    });
-                }
-            if (failure is "timeout" or "cancel")
-                await Task.WhenAll(blockers.Select(signal => signal.Task)).WaitAsync(TimeSpan.FromSeconds(5));
-            using var cancellation = new CancellationTokenSource();
-            var ran = false;
-            fixture.Mounts.MarkPending(fixture.Definition.Id, false);
-            Assert.True(fixture.Queue($"mount:{fixture.Definition.Id.Value:N}", _ =>
-            {
-                ran = true;
-                return failure == "exception" ? throw new InvalidOperationException("fixture failure")
-                    : Task.FromResult(Result.Failure("fixture.failed", "The drive could not start."));
-            }, cancellation.Token));
-            if (failure == "cancel") cancellation.Cancel();
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            while (fixture.Mounts.GetSnapshots().Single().Lifecycle == MountLifecycle.Starting)
-                await Task.Delay(10, deadline.Token);
-            var snapshot = Assert.Single(fixture.Mounts.GetSnapshots());
-            Assert.Equal(MountLifecycle.Failed, snapshot.Lifecycle);
-            Assert.True(snapshot.UploadStatusStale);
-            Assert.NotEqual("Mount queued", snapshot.StatusText);
-            Assert.Equal(failure is "failure" or "exception", ran);
-            var row = new MountRow(MountDefinitionMapper.ToSettings(fixture.Definition), HostProtocol.ToStatus(snapshot));
-            Assert.True(row.CanAct);
-            Assert.Equal("Retry", row.ActionText);
-        }
-        finally { release.TrySetResult(); }
+            ran = true;
+            return failure == "exception" ? throw new InvalidOperationException("fixture failure")
+                : Task.FromResult(Result.Failure("fixture.failed", "The drive could not start."));
+        }, cancellation.Token));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (fixture.Mounts.GetSnapshots().Single().Lifecycle == MountLifecycle.Starting)
+            await Task.Delay(10, deadline.Token);
+        var snapshot = Assert.Single(fixture.Mounts.GetSnapshots());
+        Assert.Equal(MountLifecycle.Failed, snapshot.Lifecycle);
+        Assert.True(snapshot.UploadStatusStale);
+        Assert.NotEqual("Mount queued", snapshot.StatusText);
+        Assert.Equal(failure is "failure" or "exception", ran);
+        var row = new MountRow(MountDefinitionMapper.ToSettings(fixture.Definition), HostProtocol.ToStatus(snapshot));
+        Assert.True(row.CanAct);
+        Assert.Equal("Retry", row.ActionText);
     }
 
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -237,7 +277,7 @@ public sealed class WorkerQueueTests
         internal EmptyInventory Inventory { get; } = new();
         internal string PendingFile => Path.Combine(_paths.Cache, "vfs", "fixture", "pending.txt");
         internal string CacheArchiveDirectory => RcloneMountCoordinator.GetCacheArchiveDirectory(_paths, Definition.Id.Value);
-        internal Fixture(bool connectionWait = false, Func<CancellationToken, Task<bool>>? probe = null, bool pendingCache = false)
+        internal Fixture(Func<CancellationToken, Task<bool>>? probe = null, bool pendingCache = false)
         {
             if (pendingCache)
             {
@@ -255,8 +295,7 @@ public sealed class WorkerQueueTests
                 ConnectionProbe = (_, token) => probe?.Invoke(token) ?? Task.FromResult(false),
                 DirectConnectionProbeAllowed = _ => true,
             };
-            _worker = new(_paths, NullLogger<Worker>.Instance, new Lifetime(), _wipe)
-            { MountQueueTimeout = connectionWait ? TimeSpan.FromSeconds(10) : TimeSpan.FromMilliseconds(300) };
+            _worker = new(_paths, NullLogger<Worker>.Instance, new Lifetime(), _wipe);
             typeof(Worker).GetField("_mounts", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(_worker, Mounts);
             typeof(Worker).GetField("_settings", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(_worker,
                 new ManagerSettings { Mounts = [MountDefinitionMapper.ToSettings(Definition)] });
@@ -278,6 +317,7 @@ public sealed class WorkerQueueTests
             Assert.Equal(MountLifecycle.WaitingForConnection, Assert.Single(Mounts.GetSnapshots()).Lifecycle);
         }
         internal bool HasMountOperation => Operations.ContainsKey($"mount:{Definition.Id.Value:N}");
+        internal void RemoveEngine() => File.Delete(_paths.RcloneExecutable);
         internal void MakeRetryDue() => Mounts.NotifyNetworkChanged();
         internal void SetStartingSnapshot()
         {
@@ -296,7 +336,7 @@ public sealed class WorkerQueueTests
                 .GetField("_operations", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(_worker)!;
         internal bool Queue(string key, Func<CancellationToken, Task<OperationResult>> action, CancellationToken token = default) =>
             (bool)typeof(Worker).GetMethod("Queue", BindingFlags.Instance | BindingFlags.NonPublic)!
-                .Invoke(_worker, [key, action, token, null])!;
+                .Invoke(_worker, [key, action, token, null, null])!;
         public async ValueTask DisposeAsync()
         {
             var operations = (ConcurrentDictionary<string, CancellationTokenSource>)typeof(Worker)

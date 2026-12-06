@@ -1,3 +1,4 @@
+using System.IO;
 using System.Windows;
 using ResoDrive.Windows;
 
@@ -24,7 +25,7 @@ public partial class MainWindow
             return;
 
         if (UnpromptedCacheRecovery() is { } row)
-            await ExecuteUiActionAsync(CacheRecoveryFailureTitle, () => ArchiveMountCacheAsync(row));
+            await ExecuteUiActionAsync(CacheRecoveryFailureTitle, () => OpenCacheRecoveryAsync(row));
     }
 
     private Task OpenCacheRecoveryFromTrayAsync(Guid mountId) => ExecuteUiActionAsync(CacheRecoveryFailureTitle, async () =>
@@ -32,54 +33,111 @@ public partial class MainWindow
         SelectPage("Mounts");
         RestoreWindow();
         if (_model.Mounts.FirstOrDefault(row => row.Id == mountId && row.CanRecoverCacheAndMount) is { } row)
-            await ArchiveMountCacheAsync(row);
+            await OpenCacheRecoveryAsync(row);
     });
 
-    private async Task ArchiveMountCacheAsync(MountRow row)
+    private Task OpenCacheRecoveryAsync(MountRow row, bool repairMetadata = false)
     {
-        var mountAfterRecovery = row.Enabled;
-        if (_cacheRecoveryActive || !(mountAfterRecovery ? row.CanRecoverCacheAndMount : row.CanArchiveOfflineCache)) return;
-        if (mountAfterRecovery && _rcloneMutationBusy)
-            throw new InvalidOperationException("Wait for the rclone component operation to finish before recovering and mounting a drive.");
+        if (_cacheRecoveryActive) return Task.CompletedTask;
+        CacheRecoveryWindow dialog;
+        if (repairMetadata)
+        {
+            if (!CanInteractWithHost) return Task.CompletedTask;
+            var service = new CacheMetadataRecoveryService(_paths, _accountData);
+            dialog = CreateCacheRecoveryWindow(row, "Back up and recheck",
+                "ResoDrive saves the cached file and its metadata, then compares the file with the server. If they match, rclone refreshes the cache. Close applications using this drive before starting.",
+                (progress, token) => service.RecoverAsync(row.Id, progress, token));
+        }
+        else if (row.CanRecoverCacheAndMount || (!row.Enabled && row.CanArchiveOfflineCache))
+        {
+            var mountAfterRecovery = row.CanRecoverCacheAndMount;
+            if (mountAfterRecovery && _rcloneMutationBusy)
+                throw new InvalidOperationException("Wait for the rclone component operation to finish before recovering and mounting a drive.");
+            var action = mountAfterRecovery ? "Recover and mount" : "Set aside cache";
+            var guidance = mountAfterRecovery
+                ? "ResoDrive checks the previous drive session and its cache before retrying the mount."
+                : "ResoDrive checks the drive’s cache and saves files that need review.";
+            dialog = CreateCacheRecoveryWindow(row, action,
+                guidance + " Files set aside stay on this PC. Their pending uploads stop retrying.",
+                (progress, token) => RecoverThroughHostAsync(row.Id, mountAfterRecovery, progress, token));
+        }
+        else if (row.CacheArchiveAvailable)
+        {
+            var folder = RcloneMountCoordinator.GetCacheArchiveDirectory(_paths, row.Id);
+            var savedFolder = Directory.Exists(folder) ? folder : null;
+            dialog = new CacheRecoveryWindow(row.Name, string.Empty, string.Empty, null,
+                new CacheRecoveryResult(savedFolder is not null, savedFolder,
+                    savedFolder is not null ? "These files were saved during cache recovery." : "The saved folder is no longer available."));
+        }
+        else return Task.CompletedTask;
 
         _cacheRecoveryActive = true;
         _cacheRecoveryPromptHistory.MarkOffered(row.Id);
+        dialog.Owner = this;
+        dialog.Closed += (_, _) => _cacheRecoveryActive = false;
         try
         {
-            var dialog = CreateCacheRecoveryPrompt(row, mountAfterRecovery);
-            dialog.Owner = this;
-            dialog.ShowDialog();
-            if (dialog.Result != MessageBoxResult.Yes || !CanInteractWithHost) return;
-
-            var response = await HostClient.SendAsync(new HostRequest(
-                mountAfterRecovery ? "recover-cache" : "archive-cache", row.Id, Confirmed: true),
-                _lifetimeCancellation.Token);
-            if (!CanInteractWithHost) return;
-            if (!response.Succeeded)
-                throw new InvalidOperationException(response.ErrorMessage ?? "ResoDrive could not recover the cache.");
-
-            ApplyTransferStatus(response);
-            UpdateTrayStatus();
-            if (!mountAfterRecovery && response.Mounts?.Any(mount => mount.MountId == row.Id && mount.CacheArchiveAvailable) == true &&
-                ModernMessageBox.Confirm(this, "The saved files are in the cache archive.",
-                    "Cache files saved", "Open cache archive", "Close", affirmativeIsDefault: false))
-                OpenMountCacheArchive(row);
+            dialog.Show();
         }
-        finally
+        catch
         {
             _cacheRecoveryActive = false;
+            throw;
+        }
+        return Task.CompletedTask;
+    }
+
+    private static CacheRecoveryWindow CreateCacheRecoveryWindow(MountRow row, string action, string guidance,
+        Func<IProgress<string>, CancellationToken, Task<CacheRecoveryResult>> recover)
+    {
+        var reason = string.IsNullOrWhiteSpace(row.ErrorDetail) ? string.Empty : $"{row.ErrorDetail}\n\n";
+        return new CacheRecoveryWindow(row.Name, reason + guidance, action, recover);
+    }
+
+    private async Task<CacheRecoveryResult> RecoverThroughHostAsync(Guid driveId, bool mountAfterRecovery,
+        IProgress<string> progress, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCancellation.Token);
+        deadline.CancelAfter(TimeSpan.FromMinutes(2));
+        var request = new HostRequest(mountAfterRecovery ? "recover-cache" : "archive-cache", driveId, Confirmed: true)
+        {
+            CacheRecoveryId = Guid.NewGuid(),
+        };
+        var cancellationSent = false;
+        try
+        {
+            var response = await SendRecoveryRequestAsync(request, deadline.Token).ConfigureAwait(false);
+            while (response.CacheRecovery is { } recovery)
+            {
+                if (recovery.Completed)
+                    return new CacheRecoveryResult(recovery.Succeeded, recovery.SavedDirectory, recovery.Message);
+                var sendCancellation = cancel.IsCancellationRequested && !cancellationSent;
+                cancellationSent |= sendCancellation;
+                if (!cancellationSent) progress.Report(recovery.Message);
+                await Task.Delay(TimeSpan.FromMilliseconds(350), deadline.Token).ConfigureAwait(false);
+                response = await SendRecoveryRequestAsync(request with
+                {
+                    Command = sendCancellation ? "cancel-cache-recovery" : "cache-recovery-status",
+                }, deadline.Token).ConfigureAwait(false);
+            }
+            return new CacheRecoveryResult(false, null,
+                response.ErrorMessage ?? "The background host didn’t return a recovery result. Check the drive and its saved files from drive details.");
+        }
+        catch (OperationCanceledException) when (!_lifetimeCancellation.IsCancellationRequested && deadline.IsCancellationRequested)
+        {
+            return new CacheRecoveryResult(false, null,
+                "ResoDrive is still waiting for the recovery result. Check the drive and its saved files from drive details.");
         }
     }
 
-    internal static MessageDialog CreateCacheRecoveryPrompt(MountRow row, bool mountAfterRecovery)
+    private static async Task<HostResponse> SendRecoveryRequestAsync(HostRequest request, CancellationToken token)
     {
-        var reason = string.IsNullOrWhiteSpace(row.ErrorDetail) ? string.Empty : $"{row.ErrorDetail}\n\n";
-        var action = mountAfterRecovery
-            ? "ResoDrive checks the cache and any process using it. If it can verify the drive, it will retry the mount."
-            : "ResoDrive will check the cache and set aside files that need review.";
-        return new MessageDialog($"Recover cache for {row.Name}?",
-            reason + action + " Files it sets aside stay on this PC. Pending uploads from those files will stop retrying.",
-            MessageBoxButton.YesNo, MessageBoxImage.Warning, mountAfterRecovery ? "Recover and mount" : "Set aside cache",
-            "Later", affirmativeIsDefault: false);
+        var response = await HostClient.SendAsync(request, token).ConfigureAwait(false);
+        if (response.ErrorCode is not ("host.unavailable" or "host.connection_lost" or "host.response_timeout"))
+            return response;
+        await Task.Delay(TimeSpan.FromMilliseconds(400), token).ConfigureAwait(false);
+        // The recovery ID makes a retried confirmation safe if the acknowledgement was lost.
+        return await HostClient.SendAsync(request, token).ConfigureAwait(false);
     }
 }

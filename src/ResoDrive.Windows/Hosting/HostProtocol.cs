@@ -12,7 +12,10 @@ public sealed record HostRequest(
     Guid? SyncJobId = null,
     bool Confirmed = false,
     string? ExpectedHostBaseDirectory = null,
-    bool AllowPendingUploads = false);
+    bool AllowPendingUploads = false)
+{
+    public Guid? CacheRecoveryId { get; init; }
+}
 
 public sealed record HostMountStatus(
     Guid MountId,
@@ -72,7 +75,12 @@ public sealed record HostResponse(
     string? SessionProtectionError = null,
     int ActiveSyncJobs = 0,
     bool MountStatusTruncated = false,
-    bool SyncStatusTruncated = false);
+    bool SyncStatusTruncated = false)
+{
+    public HostCacheRecovery? CacheRecovery { get; init; }
+}
+
+public sealed record HostCacheRecovery(Guid Id, bool Completed, bool Succeeded, string Message, string? SavedDirectory = null);
 
 public static class HostProtocol
 {

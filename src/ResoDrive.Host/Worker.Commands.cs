@@ -37,14 +37,12 @@ public sealed partial class Worker
         var mountId = new MountId(mountGuid);
         if (command is "run-sync" or "cancel-sync")
             return await HandleSyncCommandAsync(command, request, mountId, token).ConfigureAwait(false);
-        if (command == "stop")
-            return await HandleStopCommandAsync(request, mountId, _mounts, token).ConfigureAwait(false);
         if (command is "archive-cache" or "recover-cache")
         {
             if (!request.Confirmed)
                 return new(false, "cache.archive_confirmation", "Confirm that cached files should be set aside before continuing.");
-            if (command == "recover-cache")
-                return QueueCacheRecovery(mountId, _mounts, token);
+            if (command == "recover-cache" || request.CacheRecoveryId is not null)
+                return QueueCacheRecovery(request, mountId, command == "recover-cache", _mounts, token);
             if (_operations.ContainsKey(MountKey(mountId)))
                 return new(false, "host.operation_in_progress", "Wait for the drive's current operation to finish.");
             var archived = await _mounts.ArchiveOfflineCacheAsync(mountId, token).ConfigureAwait(false);
@@ -54,16 +52,57 @@ public sealed partial class Worker
         return QueueMountCommand(command, request, mountId, _mounts, token);
     }
 
-    private HostResponse QueueCacheRecovery(MountId id, RcloneMountCoordinator coordinator, CancellationToken token)
+    private HostResponse CacheRecoveryStatus(HostRequest request) =>
+        request.MountId is Guid mount && request.CacheRecoveryId is Guid recovery &&
+        _cacheRecoveries.TryGetValue(new MountId(mount), out var current) && current.Id == recovery
+            ? RecoveryResponse(current)
+            : new(false, "cache.recovery_result_unavailable", "The background host no longer has this recovery result. Open drive details to check the drive and its saved files.");
+
+    private static HostResponse RecoveryResponse(HostCacheRecovery recovery) =>
+        new(true, HostBaseDirectory: AppContext.BaseDirectory) { CacheRecovery = recovery };
+
+    private HostResponse QueueCacheRecovery(HostRequest request, MountId id, bool mountAfterRecovery,
+        RcloneMountCoordinator coordinator, CancellationToken token)
     {
         var definition = _definitions.SingleOrDefault(item => item.Id == id);
         if (definition is null) return new(false, "mount.not_found", "The drive no longer exists.");
-        if (!definition.Enabled) return new(false, "mount.disabled", "Enable this drive before recovering and mounting it.");
+        if (mountAfterRecovery && !definition.Enabled)
+            return new(false, "mount.disabled", "Enable this drive before recovering and mounting it.");
 
-        return Queue(MountKey(id), cancellation => coordinator.RecoverCacheAndMountAsync(id, cancellation),
-            token, () => coordinator.MarkPending(id, stopping: false))
-            ? Status()
-            : new(false, "host.operation_in_progress", "Wait for the drive's current operation to finish.");
+        if (request.CacheRecoveryId is Guid recoveryId &&
+            _cacheRecoveries.TryGetValue(id, out var current) && current.Id == recoveryId)
+            return RecoveryResponse(current);
+
+        var pending = new HostCacheRecovery(request.CacheRecoveryId ?? Guid.NewGuid(), false, false, "Checking the drive and its cache…");
+        var previousArchive = coordinator.GetLatestCacheArchive(id);
+        var accepted = Queue(MountKey(id),
+            cancellation => mountAfterRecovery ? coordinator.RecoverCacheAndMountAsync(id, cancellation) :
+                coordinator.ArchiveOfflineCacheAsync(id, cancellation), token,
+            () =>
+            {
+                _cacheRecoveries[id] = pending;
+                if (mountAfterRecovery) coordinator.MarkPending(id, stopping: false);
+            },
+            result =>
+            {
+                var archive = coordinator.GetLatestCacheArchive(id);
+                if (archive == previousArchive) archive = null;
+                var lifecycle = coordinator.GetSnapshots().FirstOrDefault(snapshot => snapshot.MountId == id)?.Lifecycle;
+                var message = result.Error?.Message ?? (mountAfterRecovery
+                    ? lifecycle switch
+                    {
+                        MountLifecycle.Mounted => "Cache recovery finished and the drive is mounted.",
+                        MountLifecycle.WaitingForConnection => "Cache recovery finished. The drive will retry when the server is reachable.",
+                        _ => "Cache recovery finished. Check the drive status for its current connection.",
+                    }
+                    : archive is null ? "Cache recovery finished. There were no files to set aside." : "Cache recovery finished. Your files were saved for review.");
+                _cacheRecoveries[id] = pending with
+                {
+                    Completed = true, Succeeded = result.Succeeded, Message = message, SavedDirectory = archive,
+                };
+            });
+        return !accepted ? new(false, "host.operation_in_progress", "Wait for the drive's current operation to finish.") :
+            request.CacheRecoveryId is null ? Status() : RecoveryResponse(pending);
     }
 
     private async Task<HostResponse> HandleSyncCommandAsync(string command, HostRequest request, MountId mountId, CancellationToken token)
@@ -104,7 +143,14 @@ public sealed partial class Worker
             if (!uploads.Succeeded) return Response(uploads);
         }
 
-        if (!stoppingConnectionWait) return QueueMountCommand("stop", request, mountId, coordinator, token);
+        await _reloadGate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            if (_shutdownRequested)
+                return new(false, "host.stopping", "ResoDrive is stopping. Try again after it restarts.");
+            if (!stoppingConnectionWait) return QueueMountCommand("stop", request, mountId, coordinator, token);
+        }
+        finally { _reloadGate.Release(); }
 
         // Do not put Stop behind the queued retry's own operation key.
         var stopped = await coordinator.StopAsync(mountId, request.AllowPendingUploads, token).ConfigureAwait(false);

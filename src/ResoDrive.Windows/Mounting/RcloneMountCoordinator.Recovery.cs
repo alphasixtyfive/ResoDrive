@@ -45,47 +45,36 @@ public sealed partial class RcloneMountCoordinator
         }
     }
 
-    private async Task<bool> InspectAndRetireCleanRecoveryAsync(CancellationToken cancellationToken)
+    private IEnumerable<MountId> GetRecoveryMountIds() =>
+        _unverifiedOwnedWork.Keys.Concat(_recovery.GetEntries().Select(entry => entry.MountId)).Distinct()
+            .Select(id => new MountId(id));
+
+    private async Task<bool> InspectAndRetireCleanRecoveryAsync(CancellationToken token)
     {
-        if (!_unverifiedOwnedWork.IsEmpty)
+        var ids = GetRecoveryMountIds().Where(id => !_sessions.ContainsKey(id) || _unverifiedOwnedWork.ContainsKey(id.Value));
+        var pending = await Task.WhenAll(ids.Select(id => InspectRecoveryAsync(id, token))).ConfigureAwait(false);
+        return pending.Contains(true);
+    }
+
+    private async Task<bool> InspectRecoveryAsync(MountId id, CancellationToken token)
+    {
+        var gate = OperationGate(id);
+        if (!await gate.WaitAsync(0, token).ConfigureAwait(false)) return true;
+        try
         {
-            foreach (var item in _unverifiedOwnedWork.ToArray())
+            if (_unverifiedOwnedWork.TryGetValue(id.Value, out var owner))
             {
-                var gate = OperationGate(new MountId(item.Key));
-                if (!await gate.WaitAsync(0, cancellationToken).ConfigureAwait(false)) continue;
-                try
-                {
-                    if (MountOwnershipStore.IsDefinitelyGone(item.Value))
-                    {
-                        await RetirePreviousProcessAsync(item.Key, cancellationToken).ConfigureAwait(false);
-                        var id = new MountId(item.Key);
-                        if (_recovery.Find(id) is null) ClearRecoverySnapshot(id);
-                    }
-                }
-                finally { gate.Release(); }
+                if (!MountOwnershipStore.IsDefinitelyGone(owner)) return true;
+                await RetirePreviousProcessAsync(id.Value, token).ConfigureAwait(false);
+                if (_recovery.Find(id) is null) ClearRecoverySnapshot(id);
             }
+            if (_sessions.ContainsKey(id) || _recovery.Find(id) is not { } entry) return false;
+            if (!await RecoveryCacheIsCleanAsync(entry, token).ConfigureAwait(false)) return true;
+            await _recovery.RemoveAsync(id, token).ConfigureAwait(false);
+            ClearRecoverySnapshot(id);
+            return false;
         }
-        var pendingRecovery = false;
-        foreach (var entry in _recovery.GetEntries())
-        {
-            var id = new MountId(entry.MountId);
-            var gate = OperationGate(id);
-            if (!await gate.WaitAsync(0, cancellationToken).ConfigureAwait(false)) { pendingRecovery = true; continue; }
-            try
-            {
-                if (_sessions.ContainsKey(id)) continue;
-                if (_unverifiedOwnedWork.ContainsKey(entry.MountId)) { pendingRecovery = true; continue; }
-                if (_recovery.Find(id) is not { } current) continue;
-                if (await RecoveryCacheIsCleanAsync(current, cancellationToken).ConfigureAwait(false))
-                {
-                    await _recovery.RemoveAsync(id, cancellationToken).ConfigureAwait(false);
-                    ClearRecoverySnapshot(id);
-                }
-                else pendingRecovery = true;
-            }
-            finally { gate.Release(); }
-        }
-        return pendingRecovery;
+        finally { gate.Release(); }
     }
 
     private async Task RecoverOwnedProcessesAsync(Dictionary<MountId, MountDefinition> definitions, CancellationToken cancellationToken)
@@ -177,53 +166,71 @@ public sealed partial class RcloneMountCoordinator
         _controls.Remove(mountId);
     }
 
-    private async Task ResumePendingCacheRecoveryAsync(Dictionary<MountId, MountDefinition> definitions,
-        Action<MountId, Func<CancellationToken, Task<OperationResult>>>? queueRecovery, CancellationToken token)
+    private async Task ResumePendingCacheRecoveryAsync(
+        Action<MountId, Func<CancellationToken, Task<OperationResult>>>? queueRecovery, bool queueStartupCacheChecks, CancellationToken token)
     {
         foreach (var entry in _recovery.GetEntries())
         {
             var id = new MountId(entry.MountId);
-            var operationGate = OperationGate(id);
-            if (queueRecovery is null)
-                await operationGate.WaitAsync(token).ConfigureAwait(false);
-            else if (!await operationGate.WaitAsync(0, token).ConfigureAwait(false))
-                continue;
-            var reconnect = false;
-            try
+            if (queueStartupCacheChecks && queueRecovery is not null)
             {
-                if (_sessions.ContainsKey(id) || _unverifiedOwnedWork.ContainsKey(entry.MountId) ||
-                    _recovery.Find(id) is not { } current) continue;
-                // The exit observer owns this delayed reconnect and its backoff.
-                // Reconciliation must not launch a second recovery attempt early.
-                if (_snapshots.TryGetValue(id, out var pending) && pending.Lifecycle is MountLifecycle.WaitingToRestart or MountLifecycle.WaitingForConnection)
-                    continue;
-                if (await RecoveryCacheIsCleanAsync(current, token).ConfigureAwait(false))
+                if (!_sessions.ContainsKey(id) && !_unverifiedOwnedWork.ContainsKey(id.Value))
                 {
-                    await _recovery.RemoveAsync(id, token).ConfigureAwait(false);
-                    ClearRecoverySnapshot(id);
-                    continue;
-                }
-                if (_pausedRecovery.ContainsKey(id)) continue;
-                if (definitions.TryGetValue(id, out var definition) && definition.Enabled && MountRecoveryStore.Matches(current, definition))
-                    reconnect = true;
-                else
-                    Publish(new MountSnapshot
+                    queueRecovery(id, async cancellation =>
                     {
-                        MountId = id, Lifecycle = MountLifecycle.Failed,
-                        UploadRecoveryRequired = true, UploadStatusStale = true,
-                        CacheRecoverySuggested = definitions.TryGetValue(id, out var blocked) && blocked.Enabled,
-                        FailureRequiresCacheRecovery = true,
-                        StatusText = PendingCacheStatus(current)
+                        var startup = await InspectPendingRecoveryAsync(id, startCleanAutomaticMount: true,
+                            waitForOperation: true, cancellation).ConfigureAwait(false);
+                        return startup is { } intent
+                            ? await StartInternalAsync(id, intent, cancellation).ConfigureAwait(false)
+                            : Result.Success();
                     });
+                }
+                continue;
             }
-            finally { operationGate.Release(); }
-            // Starting takes this same operation gate. Release inspection first.
-            if (!reconnect) continue;
+            var reconnect = await InspectPendingRecoveryAsync(id, startCleanAutomaticMount: false,
+                waitForOperation: queueRecovery is null, token).ConfigureAwait(false);
+            if (reconnect is not { } start) continue;
             if (queueRecovery is null)
-                await StartInternalAsync(id, StartIntent.CacheRecovery, token).ConfigureAwait(false);
+                await StartInternalAsync(id, start, token).ConfigureAwait(false);
             else
-                queueRecovery(id, cancellation => StartInternalAsync(id, StartIntent.CacheRecovery, cancellation));
+                queueRecovery(id, cancellation => StartInternalAsync(id, start, cancellation));
         }
+    }
+
+    private async Task<StartIntent?> InspectPendingRecoveryAsync(MountId id, bool startCleanAutomaticMount,
+        bool waitForOperation, CancellationToken token)
+    {
+        var gate = OperationGate(id);
+        if (waitForOperation) await gate.WaitAsync(token).ConfigureAwait(false);
+        else if (!await gate.WaitAsync(0, token).ConfigureAwait(false)) return null;
+        try
+        {
+            if (_sessions.ContainsKey(id) || _unverifiedOwnedWork.ContainsKey(id.Value)) return null;
+            // Delayed reconnect and network retry already own this drive.
+            if (_snapshots.TryGetValue(id, out var pending) && pending.Lifecycle is MountLifecycle.WaitingToRestart or MountLifecycle.WaitingForConnection)
+                return null;
+            var definition = _definitions.GetValueOrDefault(id);
+            var automatic = startCleanAutomaticMount && definition?.IsAutomaticStartEligible(MountLifecycle.Stopped) == true;
+            if (_recovery.Find(id) is not { } entry) return automatic ? StartIntent.Manual : null;
+            if (await RecoveryCacheIsCleanAsync(entry, token).ConfigureAwait(false))
+            {
+                await _recovery.RemoveAsync(id, token).ConfigureAwait(false);
+                ClearRecoverySnapshot(id);
+                return automatic ? StartIntent.Manual : null;
+            }
+            if (_pausedRecovery.ContainsKey(id)) return null;
+            if (definition is { Enabled: true } && MountRecoveryStore.Matches(entry, definition)) return StartIntent.CacheRecovery;
+            Publish(new MountSnapshot
+            {
+                MountId = id, Lifecycle = MountLifecycle.Failed,
+                UploadRecoveryRequired = true, UploadStatusStale = true,
+                CacheRecoverySuggested = definition?.Enabled == true,
+                FailureRequiresCacheRecovery = true,
+                StatusText = PendingCacheStatus(entry)
+            });
+            return null;
+        }
+        finally { gate.Release(); }
     }
 
     private async Task<bool> RecoveryCacheIsCleanAsync(MountRecoveryEntry entry, CancellationToken token)

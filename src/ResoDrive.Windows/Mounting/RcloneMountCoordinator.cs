@@ -93,7 +93,8 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
         ReconcileAsync(definitions, queueRecovery: null, cancellationToken);
 
     public async Task<OperationResult> ReconcileAsync(IReadOnlyList<MountDefinition> definitions,
-        Action<MountId, Func<CancellationToken, Task<OperationResult>>>? queueRecovery, CancellationToken cancellationToken)
+        Action<MountId, Func<CancellationToken, Task<OperationResult>>>? queueRecovery, CancellationToken cancellationToken,
+        bool queueStartupCacheChecks = false)
     {
         ArgumentNullException.ThrowIfNull(definitions);
         var validation = new MountDefinitionValidator().ValidateCatalog(definitions);
@@ -147,7 +148,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
                 await RecoverOwnedProcessesAsync(incoming, cancellationToken).ConfigureAwait(false);
                 _initialOwnershipScanCompleted = true;
             }
-            await ResumePendingCacheRecoveryAsync(incoming, queueRecovery, cancellationToken).ConfigureAwait(false);
+            await ResumePendingCacheRecoveryAsync(queueRecovery, queueStartupCacheChecks, cancellationToken).ConfigureAwait(false);
             return Result.Success();
         }
         catch (Exception exception) when (Expected(exception))
@@ -282,6 +283,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
     {
         _cacheWatcher.Dispose();
         await _lifetime.CancelAsync().ConfigureAwait(false);
+        await DrainHealthChecksAsync().ConfigureAwait(false);
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -404,6 +406,25 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
             if (archive is null && _recovery.Find(mountId) is { } currentRecovery &&
                 currentRecovery.ConfigFingerprint == configFingerprint)
                 archive = PlanCacheArchive(definition, currentRecovery, wholeCache: false, cancellationToken);
+            if (archive is not null || unlocatedRecovery is not null)
+            {
+                using var leaseDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                leaseDeadline.CancelAfter(CacheArchiveTimeout);
+                try { recoveryLease = await _cacheAccountData.AcquireAsync(leaseDeadline.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    return Fail(definition, "mount.cache_identity_changed", CacheIdentityChangedStatus);
+                }
+            }
+            var occupied = await _inventory.GetOccupiedDriveLettersAsync(cancellationToken).ConfigureAwait(false);
+            if (!occupied.Succeeded || occupied.Value is null)
+            {
+                return Fail(definition, occupied.Error?.Code ?? "drives.unavailable", occupied.Error?.Message ?? "Drive status is unavailable.");
+            }
+            if (definition.Target is MountTarget.Drive drive && occupied.Value.Contains(drive.Letter))
+            {
+                return Fail(definition, "mount.target_in_use", $"Drive {drive.Letter}: is already in use.");
+            }
             await _launchGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             launchReserved = true;
             if (HasUnverifiedMountConflict(definition))
@@ -414,16 +435,6 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
             }
             if (_sessions.Values.Any(session => CacheScopesOverlap(session.Definition, definition)))
                 return Fail(definition, "mount.cache_in_use", "Another connected drive uses overlapping storage and cache. Disconnect it before connecting this drive.");
-            var occupied = await _inventory.GetOccupiedDriveLettersAsync(cancellationToken).ConfigureAwait(false);
-            if (!occupied.Succeeded || occupied.Value is null)
-            {
-                return Fail(definition, occupied.Error?.Code ?? "drives.unavailable", occupied.Error?.Message ?? "Drive status is unavailable.");
-            }
-            if (definition.Target is MountTarget.Drive drive && occupied.Value.Contains(drive.Letter))
-            {
-                return Fail(definition, "mount.target_in_use", $"Drive {drive.Letter}: is already in use.");
-            }
-
             if (!ConnectionRequestIsCurrent(mountId, connectionGeneration)) return Result.Success();
             if (unlocatedRecovery is not null)
             {
@@ -431,7 +442,6 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
                 recoveryDeadline.CancelAfter(CacheArchiveTimeout);
                 try
                 {
-                    recoveryLease = await _cacheAccountData.AcquireAsync(recoveryDeadline.Token).ConfigureAwait(false);
                     if (!await TryRetireUnlocatedCacheAsync(definition, unlocatedRecovery, configFingerprint, recoveryDeadline.Token).ConfigureAwait(false))
                         return Fail(definition, "mount.cache_identity_changed", CacheIdentityChangedStatus);
                 }

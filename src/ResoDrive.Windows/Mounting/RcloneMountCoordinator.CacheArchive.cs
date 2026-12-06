@@ -9,7 +9,10 @@ public sealed partial class RcloneMountCoordinator
 {
     private static readonly TimeSpan CacheArchiveTimeout = TimeSpan.FromSeconds(4);
     private readonly ConcurrentDictionary<MountId, bool> _cacheArchives = new();
+    private readonly ConcurrentDictionary<MountId, string> _latestCacheArchives = new();
     private readonly AccountDataGuard _cacheAccountData;
+
+    public string? GetLatestCacheArchive(MountId id) => _latestCacheArchives.GetValueOrDefault(id);
 
     public static string GetCacheArchiveDirectory(ApplicationPaths paths, Guid mountId)
     {
@@ -51,13 +54,13 @@ public sealed partial class RcloneMountCoordinator
                 return Result.Success();
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(CacheArchiveTimeout);
+            using var lease = await _cacheAccountData.AcquireAsync(deadline.Token).ConfigureAwait(false);
             await _launchGate.WaitAsync(deadline.Token).ConfigureAwait(false);
             try
             {
                 if (entry.MetadataPath is null)
                 {
                     await ValidateCacheArchiveOwnershipAsync(definition, entry, deadline.Token).ConfigureAwait(false);
-                    using var lease = await _cacheAccountData.AcquireAsync(deadline.Token).ConfigureAwait(false);
                     if (!await RecoveryCacheIsCleanAsync(entry, deadline.Token).ConfigureAwait(false))
                         return Result.Failure("cache.archive_unknown", "ResoDrive could not identify this drive's earlier cache. Choose Recover and mount to check whether the drive can reconnect safely.", true);
                     await _recovery.RemoveAsync(id, deadline.Token).ConfigureAwait(false);
@@ -160,7 +163,6 @@ public sealed partial class RcloneMountCoordinator
         try
         {
             await ValidateCacheArchiveOwnershipAsync(definition, plan.Entry, deadline.Token).ConfigureAwait(false);
-            using var lease = await _cacheAccountData.AcquireAsync(deadline.Token).ConfigureAwait(false);
             if (plan.WholeCache && !plan.Confirmed &&
                 HasVerifiedDirtyMetadata(GetArchiveSourcePaths(plan.Entry, plan.Entry.MetadataPath!).Metadata, deadline.Token))
                 throw new IOException("This cache has pending uploads. Open drive details to review recovery options.");
@@ -265,6 +267,7 @@ public sealed partial class RcloneMountCoordinator
             }
             await commit().ConfigureAwait(false);
             _cacheArchives[id] = true;
+            _latestCacheArchives[id] = destination;
         }
         catch (Exception exception) when (Expected(exception) || exception is OperationCanceledException)
         {
@@ -276,6 +279,7 @@ public sealed partial class RcloneMountCoordinator
             }
             if (rollbackFailures.Count == 0) throw;
             _cacheArchives[id] = true;
+            _latestCacheArchives[id] = destination;
             rollbackFailures.Add(exception);
             throw new IOException("Recovery stopped partway through. Some files were saved in the cache archive. Open drive details to review them.",
                 new AggregateException(rollbackFailures));

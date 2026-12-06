@@ -5,6 +5,9 @@ namespace ResoDrive.Windows;
 
 public sealed partial class RcloneMountCoordinator
 {
+    private readonly object _healthGate = new();
+    private readonly Dictionary<MountId, Task> _healthChecks = [];
+
     public async Task<OperationResult> CheckPendingUploadsForMountAsync(MountId id, CancellationToken token = default)
     {
         var gate = OperationGate(id);
@@ -46,10 +49,51 @@ public sealed partial class RcloneMountCoordinator
             : Result.Success();
     }
 
-    public async Task RefreshHealthAsync(CancellationToken cancellationToken = default)
+    public Task RefreshHealthAsync(CancellationToken cancellationToken = default) =>
+        Task.WhenAll(ScheduleHealthChecks(reportFailure: null, cancellationToken));
+
+    public void QueueHealthChecks(Action<Exception> reportFailure) =>
+        ScheduleHealthChecks(reportFailure, CancellationToken.None);
+
+    private Task[] ScheduleHealthChecks(Action<Exception>? reportFailure, CancellationToken token)
     {
-        await Task.WhenAll(_sessions.Values.Select(session => RefreshHealthAsync(session, cancellationToken))).ConfigureAwait(false);
-        await InspectAndRetireCleanRecoveryAsync(cancellationToken).ConfigureAwait(false);
+        lock (_healthGate)
+        {
+            if (_lifetime.IsCancellationRequested) return [];
+            foreach (var id in _healthChecks.Where(check => check.Value.IsCompleted).Select(check => check.Key).ToArray())
+                _healthChecks.Remove(id);
+
+            foreach (var id in _sessions.Keys.Concat(GetRecoveryMountIds()).Distinct())
+            {
+                if (_healthChecks.ContainsKey(id)) continue;
+                // A Windows driver can block before the first await. Dispatch each
+                // drive independently and keep only one check in flight per drive.
+                _healthChecks.Add(id, Task.Run(() => RefreshMountHealthAsync(id, reportFailure, token), CancellationToken.None));
+            }
+            return [.. _healthChecks.Values];
+        }
+    }
+
+    private async Task RefreshMountHealthAsync(MountId id, Action<Exception>? reportFailure, CancellationToken token)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token, _lifetime.Token);
+        try
+        {
+            if (_sessions.TryGetValue(id, out var session))
+                await RefreshHealthAsync(session, lifetime.Token).ConfigureAwait(false);
+            else
+                await InspectRecoveryAsync(id, lifetime.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        catch (Exception exception) when (reportFailure is not null)
+        {
+            reportFailure(exception);
+        }
+    }
+
+    private Task DrainHealthChecksAsync()
+    {
+        lock (_healthGate) return Task.WhenAll(_healthChecks.Values);
     }
 
     private async Task RefreshHealthAsync(Session session, CancellationToken cancellationToken)
@@ -68,6 +112,8 @@ public sealed partial class RcloneMountCoordinator
             return;
         try
         {
+            if (!_sessions.TryGetValue(session.Definition.Id, out var current) || !ReferenceEquals(current, session))
+                return;
             if (session.Stopping && ProcessTermination.HasExitedOrUnavailable(session.Process))
             {
                 await CompleteStoppedSessionAsync(session).ConfigureAwait(false);

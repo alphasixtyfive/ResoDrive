@@ -40,7 +40,8 @@ public sealed partial class Worker
         string key,
         Func<CancellationToken, Task<OperationResult>> action,
         CancellationToken token,
-        Action? onQueued = null)
+        Action? onQueued = null,
+        Action<OperationResult>? onCompleted = null)
     {
         if (_shutdownRequested)
             return false;
@@ -54,19 +55,22 @@ public sealed partial class Worker
         UpdateSessionProtection();
         // Preflight can enter synchronous filesystem code before its first await.
         // Keep it off the command thread so the handler can release the reload gate promptly.
-        Track(Task.Run(() => RunAsync(key, source, action), CancellationToken.None));
+        Track(Task.Run(() => RunAsync(key, source, action, onCompleted), CancellationToken.None));
         return true;
     }
 
-    private async Task RunAsync(string key, CancellationTokenSource source, Func<CancellationToken, Task<OperationResult>> action)
+    private async Task RunAsync(string key, CancellationTokenSource source,
+        Func<CancellationToken, Task<OperationResult>> action, Action<OperationResult>? onCompleted)
     {
-        var slots = key.StartsWith(SyncOperationPrefix, StringComparison.Ordinal) ? _syncSlots : _mountSlots;
+        var isSync = key.StartsWith(SyncOperationPrefix, StringComparison.Ordinal);
+        OperationResult? result = null;
         try
         {
-            if (!await AcquireOperationSlotAsync(key, slots, source.Token).ConfigureAwait(false)) return;
+            source.Token.ThrowIfCancellationRequested();
+            if (isSync) await _syncSlots.WaitAsync(source.Token).ConfigureAwait(false);
             try
             {
-                var result = await action(source.Token).ConfigureAwait(false);
+                result = await action(source.Token).ConfigureAwait(false);
                 if (!result.Succeeded && result.Error?.Code != "sync.cancelled")
                 {
                     ReportMountOperationFailure(key, result.Error?.Message ?? "The drive operation could not finish. Retry the drive.");
@@ -75,40 +79,34 @@ public sealed partial class Worker
             }
             finally
             {
-                slots.Release();
+                if (isSync) _syncSlots.Release();
             }
         }
         catch (OperationCanceledException) when (source.IsCancellationRequested)
         {
-            ReportMountOperationFailure(key, "The drive operation was cancelled. Retry the drive when ready.");
+            result = Result.Failure("host.operation_cancelled", "The drive operation was cancelled. Retry the drive when ready.", true);
+            ReportMountOperationFailure(key, result.Error!.Message);
         }
         catch (Exception exception)
         {
-            ReportMountOperationFailure(key, "The drive operation could not finish. Retry the drive.");
+            result = Result.Failure("host.operation_failed", "The drive operation could not finish. Retry the drive.", true);
+            ReportMountOperationFailure(key, result.Error!.Message);
             LogOperationException(_logger, key, exception);
         }
         finally
         {
-            _connectionRetryOperations.TryRemove(new KeyValuePair<string, CancellationTokenSource>(key, source));
-            if (_operations.TryGetValue(key, out var current) && ReferenceEquals(current, source))
+            try
             {
-                _operations.TryRemove(key, out _);
+                if (result is not null) onCompleted?.Invoke(result);
             }
-            source.Dispose();
-            UpdateSessionProtection();
+            finally
+            {
+                _connectionRetryOperations.TryRemove(new KeyValuePair<string, CancellationTokenSource>(key, source));
+                _operations.TryRemove(new KeyValuePair<string, CancellationTokenSource>(key, source));
+                source.Dispose();
+                UpdateSessionProtection();
+            }
         }
-    }
-
-    private async Task<bool> AcquireOperationSlotAsync(string key, SemaphoreSlim slots, CancellationToken token)
-    {
-        if (ReferenceEquals(slots, _syncSlots))
-        {
-            await slots.WaitAsync(token).ConfigureAwait(false);
-            return true;
-        }
-        if (await slots.WaitAsync(MountQueueTimeout, token).ConfigureAwait(false)) return true;
-        ReportMountOperationFailure(key, "The drive could not start because other drive operations are taking too long. Retry the drive.");
-        return false;
     }
 
     private void CancelOperation(string key)

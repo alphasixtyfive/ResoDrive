@@ -10,6 +10,82 @@ namespace ResoDrive.Windows.Tests;
 public sealed class RcloneMountCoordinatorLifetimeTests
 {
     [Fact]
+    public async Task HealthyDriveKeepsPollingWhileAnotherReadinessProbeIsBlocked()
+    {
+        await using var fixture = new Fixture();
+        var slow = fixture.Definition;
+        var healthy = slow with { Id = MountId.New(), DisplayName = "Healthy drive", RemoteName = "healthy", Target = new MountTarget.Drive('S') };
+        Assert.True((await fixture.Coordinator.ReconcileAsync([slow, healthy])).Succeeded);
+        using var process = Process.Start(new ProcessStartInfo("cmd.exe", "/c ping -n 30 127.0.0.1 > nul")
+            { UseShellExecute = false, CreateNoWindow = true })!;
+        fixture.AddSession(process, slow);
+        fixture.AddSession(process, healthy);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var healthyChecks = 0;
+        var slowChecks = 0;
+        fixture.Inventory.CheckMounted = async target =>
+        {
+            if (target == slow.Target)
+            {
+                Interlocked.Increment(ref slowChecks);
+                entered.TrySetResult();
+                return await release.Task;
+            }
+            return Interlocked.Increment(ref healthyChecks) == 1;
+        };
+        var errors = new ConcurrentQueue<Exception>();
+        try
+        {
+            fixture.Coordinator.QueueHealthChecks(errors.Enqueue);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await WaitUntilAsync(() => fixture.Coordinator.GetSnapshots().Any(snapshot =>
+                snapshot.MountId == healthy.Id && snapshot.Lifecycle == MountLifecycle.Mounted));
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (fixture.Coordinator.GetSnapshots().Single(snapshot => snapshot.MountId == healthy.Id).Lifecycle != MountLifecycle.Degraded)
+            {
+                fixture.Coordinator.QueueHealthChecks(errors.Enqueue);
+                await Task.Delay(10, deadline.Token);
+            }
+            Assert.False(release.Task.IsCompleted);
+            Assert.Equal(1, Volatile.Read(ref slowChecks));
+            Assert.Empty(errors);
+        }
+        finally
+        {
+            release.TrySetResult(false);
+            if (!process.HasExited) process.Kill();
+            await process.WaitForExitAsync();
+        }
+    }
+
+    [Fact]
+    public async Task StartupQueuesCacheInspectionWithoutWaitingOnTheDriveGate()
+    {
+        await using var fixture = new Fixture();
+        var drive = fixture.Definition with { AutoMount = AutoMountPolicy.OnApplicationStart };
+        await fixture.SeedPendingCacheAsync(drive);
+        var gate = (SemaphoreSlim)typeof(RcloneMountCoordinator)
+            .GetMethod("OperationGate", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(fixture.Coordinator, [drive.Id])!;
+        Func<CancellationToken, Task<OperationResult>>? start = null;
+        await gate.WaitAsync();
+        try
+        {
+            var result = await fixture.Coordinator.ReconcileAsync([drive], (id, operation) =>
+            {
+                Assert.Equal(drive.Id, id);
+                start = operation;
+            }, CancellationToken.None, queueStartupCacheChecks: true).WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.True(result.Succeeded);
+            Assert.NotNull(start);
+        }
+        finally { gate.Release(); }
+        var recovery = await start!(CancellationToken.None);
+        Assert.Equal("rclone.not_found", recovery.Error?.Code);
+    }
+
+    [Fact]
     public async Task CacheWatcherInvalidatesOnlyItsDriveAndIdlePollingWaitsForAChange()
     {
         await using var fixture = new Fixture();
@@ -446,13 +522,14 @@ public sealed class RcloneMountCoordinatorLifetimeTests
     {
         public int StartChecks { get; private set; }
         public Func<CancellationToken, Task>? BeforeStartCheck { get; set; }
+        public Func<MountTarget, Task<bool>>? CheckMounted { get; set; }
         public async Task<OperationResult<IReadOnlySet<char>>> GetOccupiedDriveLettersAsync(CancellationToken cancellationToken = default)
         {
             StartChecks++;
             if (BeforeStartCheck is not null) await BeforeStartCheck(cancellationToken);
             return Result.Success<IReadOnlySet<char>>(new HashSet<char>());
         }
-        public Task<OperationResult<bool>> IsMountedAsync(MountTarget target, CancellationToken cancellationToken = default) =>
-            Task.FromResult(Result.Success(false));
+        public async Task<OperationResult<bool>> IsMountedAsync(MountTarget target, CancellationToken cancellationToken = default) =>
+            Result.Success(CheckMounted is not null && await CheckMounted(target));
     }
 }

@@ -2,7 +2,6 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Threading;
-using ResoDrive.Core.Settings;
 using ResoDrive.Windows;
 
 namespace ResoDrive.App.Tests;
@@ -24,46 +23,34 @@ internal static class CacheRecoveryWindowTests
 
     private static void VerifyMountPrompt()
     {
-        var driveId = Guid.NewGuid();
-        var settings = new MountSettings { Id = driveId, DisplayName = "Shared files", RemoteName = "test" };
-        var status = new HostMountStatus(driveId, "Failed", "The earlier cache needs review.")
-        {
-            UploadRecoveryRequired = true,
-            CacheRecoverySuggested = true
-        };
-        var dialog = MainWindow.CreateCacheRecoveryPrompt(new MountRow(settings, status), mountAfterRecovery: true);
+        var dialog = new CacheRecoveryWindow("Shared files",
+            "ResoDrive checks the previous drive and its cache before mounting. Pending uploads from files set aside stop retrying.",
+            "Recover and mount", (_, _) => Task.FromResult(new CacheRecoveryResult(true, null, "The drive is mounted.")));
         try
         {
             dialog.Show();
-            var message = Assert.IsType<TextBlock>(dialog.FindName("MessageText"));
-            Assert.Contains("If it can verify the drive, it will retry the mount.", message.Text, StringComparison.Ordinal);
+            var message = Assert.IsType<TextBlock>(dialog.FindName("GuidanceText"));
             Assert.Contains("Pending uploads", message.Text, StringComparison.Ordinal);
-            var panel = Assert.IsAssignableFrom<Panel>(dialog.FindName("ButtonsPanel"));
-            var buttons = panel.Children.OfType<Button>().ToArray();
-            Assert.Collection(buttons, later =>
-            {
-                Assert.Equal("Later", later.Content);
-                Assert.True(later.IsDefault);
-            }, recover =>
-            {
-                Assert.Equal("Recover and mount", recover.Content);
-                Assert.False(recover.IsDefault);
-            });
+            var close = Assert.IsType<Button>(dialog.FindName("CloseButton"));
+            var recover = Assert.IsType<Button>(dialog.FindName("RecoverButton"));
+            Assert.True(close.IsDefault);
+            Assert.Equal("Recover and mount", recover.Content);
+            Assert.False(recover.IsDefault);
 
             foreach (var scale in new[] { 1d, 1.5d, 2d })
             {
                 VisualTreeHelper.SetRootDpi(dialog, new DpiScale(scale, scale));
                 dialog.UpdateLayout();
                 var root = Assert.IsAssignableFrom<FrameworkElement>(dialog.Content);
-                foreach (var button in buttons)
+                foreach (var button in new[] { close, recover })
                 {
                     var bounds = button.TransformToAncestor(root).TransformBounds(new Rect(button.RenderSize));
                     Assert.True(bounds.Left >= 0 && bounds.Right <= root.ActualWidth && bounds.Bottom <= root.ActualHeight);
                 }
                 MainWindowUpdateTests.Capture(root, scale, new Size(dialog.Width, root.ActualHeight), "cache-recovery-prompt");
             }
-            buttons[0].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Assert.Equal(MessageBoxResult.No, dialog.Result);
+            close.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.False(dialog.IsVisible);
         }
         finally
         {
@@ -76,8 +63,10 @@ internal static class CacheRecoveryWindowTests
         var completion = new TaskCompletionSource<CacheRecoveryResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var started = false;
         var cancelled = false;
-        var backup = Path.Combine(Path.GetTempPath(), "ResoDrive-Recovery", "disposable-preview");
-        var window = new CacheRecoveryWindow("Shared files", async (progress, token) =>
+        var backup = Directory.CreateTempSubdirectory("resodrive-recovery-preview-").FullName;
+        File.WriteAllText(Path.Combine(backup, "budget.xlsx"), "disposable example");
+        var window = new CacheRecoveryWindow("Shared files", "ResoDrive saves a copy before comparing it with the server.",
+            "Back up and recheck", async (progress, token) =>
         {
             progress.Report("Comparing the cached file with the server…");
             using var registration = token.Register(() =>
@@ -95,6 +84,7 @@ internal static class CacheRecoveryWindowTests
             var close = Assert.IsType<Button>(window.FindName("CloseButton"));
             var open = Assert.IsType<Button>(window.FindName("BackupButton"));
             var text = Assert.IsType<TextBlock>(window.FindName("ProgressText"));
+            var files = Assert.IsType<TextBlock>(window.FindName("SavedFilesText"));
             if (!cancel) Capture(window, "cache-recovery-ready");
             run.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Until(() => started);
@@ -110,10 +100,11 @@ internal static class CacheRecoveryWindowTests
                 completion.SetResult(new(false, backup,
                     "The cached file differs from the server. Both copies were saved for review; the cache was left unchanged."));
             }
-            Until(() => run.Visibility == Visibility.Collapsed);
+            Until(() => run.Visibility == Visibility.Collapsed && files.Visibility == Visibility.Visible && close.IsEnabled);
             Assert.True(close.IsEnabled);
             Assert.Equal("Close", close.Content);
             Assert.Equal(Visibility.Visible, open.Visibility);
+            Assert.Equal("budget.xlsx", files.Text);
             Assert.Contains(cancel ? "cancelled" : "differs", text.Text, StringComparison.Ordinal);
             if (!cancel) Capture(window, "cache-recovery-review");
         }
@@ -122,6 +113,8 @@ internal static class CacheRecoveryWindowTests
             completion.TrySetResult(new(false, backup, "Recovery stopped."));
             Until(() => !runIsActive(window));
             window.Close();
+            File.Delete(Path.Combine(backup, "budget.xlsx"));
+            Directory.Delete(backup);
         }
     }
 

@@ -485,7 +485,7 @@ public partial class MainWindow : WpfWindow
         }
         if (row.CanRecoverCacheAndMount)
         {
-            await ExecuteUiActionAsync(CacheRecoveryFailureTitle, () => ArchiveMountCacheAsync(row));
+            await ExecuteUiActionAsync(CacheRecoveryFailureTitle, () => OpenCacheRecoveryAsync(row));
             return;
         }
         var command = row.ShouldStop ? "stop" : "start";
@@ -518,39 +518,16 @@ public partial class MainWindow : WpfWindow
 
         if (row.UploadStatus?.CacheMetadataInvalid == true)
         {
-            if (!CanInteractWithHost) return;
-            var service = new CacheMetadataRecoveryService(_paths, _accountData);
-            new CacheRecoveryWindow(row.Name, (progress, token) => service.RecoverAsync(row.Id, progress, token))
-            { Owner = this }.ShowDialog();
+            await ExecuteUiActionAsync(CacheRecoveryFailureTitle, () => OpenCacheRecoveryAsync(row, repairMetadata: true));
             return;
         }
-        if (row.CanRecoverCacheAndMount || (!row.Enabled && row.CanArchiveOfflineCache))
+        if (row.CanRecoverCacheAndMount || (!row.Enabled && row.CanArchiveOfflineCache) || row.CacheArchiveAvailable)
         {
-            await ExecuteUiActionAsync(CacheRecoveryFailureTitle, () => ArchiveMountCacheAsync(row));
-            return;
-        }
-        if (row.CacheArchiveAvailable)
-        {
-            if (string.IsNullOrWhiteSpace(row.ErrorDetail) ||
-                WpfMessageBox.Confirm(this, row.ErrorDetail, $"{row.Name} could not be mounted",
-                    "Open cache archive", "Close", affirmativeIsDefault: false))
-                await ExecuteUiActionAsync("Could not open cache archive", () =>
-                {
-                    OpenMountCacheArchive(row);
-                    return Task.CompletedTask;
-                });
+            await ExecuteUiActionAsync(CacheRecoveryFailureTitle, () => OpenCacheRecoveryAsync(row));
             return;
         }
         if (!string.IsNullOrWhiteSpace(row.ErrorDetail))
             ShowError($"{row.Name} could not be mounted", row.ErrorDetail);
-    }
-
-    private void OpenMountCacheArchive(MountRow row)
-    {
-        var directory = RcloneMountCoordinator.GetCacheArchiveDirectory(_paths, row.Id);
-        if (!Directory.Exists(directory))
-            throw new IOException("The cache archive is no longer available.");
-        using var explorer = Process.Start(new ProcessStartInfo(directory) { UseShellExecute = true });
     }
 
     private async void JobAction_Click(object sender, RoutedEventArgs e)

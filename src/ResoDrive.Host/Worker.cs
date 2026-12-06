@@ -19,12 +19,11 @@ public sealed partial class Worker : BackgroundService
     private readonly IHostApplicationLifetime _applicationLifetime;
     private readonly SemaphoreSlim _reloadGate = new(1, 1);
     private readonly SemaphoreSlim _scheduleStateGate = new(1, 1);
-    // A long copy must never occupy the capacity needed to mount or disconnect a drive.
-    private readonly SemaphoreSlim _mountSlots = new(2, 2);
+    // Mount work is already bounded to one request per configured drive.
     private readonly SemaphoreSlim _syncSlots = new(2, 2);
-    internal TimeSpan MountQueueTimeout { get; init; } = TimeSpan.FromMinutes(2);
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _operations = new();
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _connectionRetryOperations = new();
+    private readonly ConcurrentDictionary<MountId, HostCacheRecovery> _cacheRecoveries = new();
     private readonly ConcurrentDictionary<int, Task> _tasks = new();
     private readonly ConcurrentDictionary<SyncJobId, DateTimeOffset> _scheduleAnchors = new();
     private readonly RemoteWipeStore _remoteWipe;
@@ -182,7 +181,6 @@ public sealed partial class Worker : BackgroundService
         sessionGuard?.Dispose();
         _reloadGate.Dispose();
         _scheduleStateGate.Dispose();
-        _mountSlots.Dispose();
         _syncSlots.Dispose();
         foreach (var source in _operations.Values)
         {
@@ -296,9 +294,18 @@ public sealed partial class Worker : BackgroundService
         {
             return Status();
         }
+        if (command == "cache-recovery-status") return CacheRecoveryStatus(request);
         if (command is "shutdown" or "exit")
         {
             return await HandleShutdownAsync(request, token).ConfigureAwait(false);
+        }
+        if (command == "stop")
+        {
+            if (request.MountId is not Guid id || id == Guid.Empty)
+                return new(false, "host.mount_id", "A valid mount ID is required.");
+            if (Volatile.Read(ref _mounts) is not { } coordinator)
+                return new(false, "host.not_ready", "The background host is not ready.");
+            return await HandleStopCommandAsync(request, new MountId(id), coordinator, token).ConfigureAwait(false);
         }
         await _reloadGate.WaitAsync(token).ConfigureAwait(false);
         try
@@ -307,6 +314,13 @@ public sealed partial class Worker : BackgroundService
                 return new(false, "host.stopping", "ResoDrive is stopping. Try again after it restarts.");
             if (command == "check-uploads")
                 return Response(await CheckPendingUploadsAsync(token).ConfigureAwait(false));
+            if (command == "cancel-cache-recovery")
+            {
+                var recovery = CacheRecoveryStatus(request);
+                if (recovery.CacheRecovery is { Completed: false } && request.MountId is Guid recoveryDrive)
+                    CancelOperation(MountKey(new MountId(recoveryDrive)));
+                return recovery;
+            }
             if (command is "reload" or "activate-runtime")
                 return await HandleReloadCommandAsync(command, request, token).ConfigureAwait(false);
             return await HandleDriveCommandAsync(command, request, token).ConfigureAwait(false);
@@ -375,7 +389,7 @@ public sealed partial class Worker : BackgroundService
                 {
                     if (connectionChanges.Consume()) _mounts.NotifyNetworkChanged();
                     QueueConnectionRetries(token);
-                    await _mounts.RefreshHealthAsync(token).ConfigureAwait(false);
+                    _mounts.QueueHealthChecks(exception => LogMountHealthFailure(_logger, exception));
                 }
                 UpdateSessionProtection();
             }
@@ -616,12 +630,14 @@ public sealed partial class Worker : BackgroundService
         var mountCoordinator = _mounts;
         var pendingRecovery = new Dictionary<MountId, Func<CancellationToken, Task<OperationResult>>>();
         var reconciled = await mountCoordinator.ReconcileAsync(definitions,
-            (id, start) => pendingRecovery.Add(id, start), token).ConfigureAwait(false);
+            (id, start) => pendingRecovery.Add(id, start), token, queueStartupCacheChecks: _settings is null).ConfigureAwait(false);
         if (!reconciled.Succeeded)
         {
             return reconciled;
         }
         _definitions = definitions;
+        foreach (var removed in _cacheRecoveries.Keys.Except(definitions.Select(definition => definition.Id)))
+            _cacheRecoveries.TryRemove(removed, out _);
         if (restartChangedMounts && definitionWork.ActiveChangedMountIds.Count != 0)
         {
             var enabledIncomingIds = definitions
@@ -855,6 +871,9 @@ public sealed partial class Worker : BackgroundService
     );
     [LoggerMessage(1001, LogLevel.Error, "Host initialization failed: {Code} {Message}")]
     private static partial void LogInitializationFailure(ILogger logger, string? code, string? message);
+
+    [LoggerMessage(1015, LogLevel.Warning, "Drive health check failed")]
+    private static partial void LogMountHealthFailure(ILogger logger, Exception exception);
     [LoggerMessage(1002, LogLevel.Warning, "A host client request failed.")]
     private static partial void LogClientFailure(ILogger logger, Exception exception);
     [LoggerMessage(1003, LogLevel.Warning, "Operation {Operation} failed: {Code} {Message}")]

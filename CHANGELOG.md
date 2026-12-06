@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.61] (6 December 2026)
+
+* Check drive health independently and keep slow drive checks from delaying unrelated mount commands.
+* Show cache recovery progress, the outcome, saved files, and their folder in the same window.
+* Preserve the exact previous process error when cache metadata also needs attention.
+* Retry temporary installer checksum responses and explain when a checksum is unavailable.
+
 ## [0.3.60] (6 December 2026)
 
 * Use software rendering for the desktop window to reduce WPF crashes during Windows display disruptions.
