@@ -1,3 +1,4 @@
+using System.Text.Json;
 using ResoDrive.Core.Settings;
 using ResoDrive.Windows;
 
@@ -22,6 +23,116 @@ public sealed class AtomicSettingsStoreTests
 
         Assert.True(result.Succeeded);
         Assert.Equal(2, result.Value?.Revision);
+    }
+
+    [Fact]
+    public async Task RuntimeKeepsFourHealthyDrivesAndDoesNotRestoreAnOlderRevision()
+    {
+        var paths = TestPaths();
+        var exported = Path.Combine(Path.GetTempPath(), $"resodrive-export-{Guid.NewGuid():N}.json");
+        try
+        {
+            paths.EnsureCreated();
+            var drives = new[] { Drive('R'), Drive('S'), Drive('T'), Drive('U') };
+            var settings = new ManagerSettings { Revision = 9, Mounts = drives };
+            var original = JsonSerializer.SerializeToNode(settings, JsonSerializerOptions.Web)!.AsObject();
+            original["mounts"]!.AsArray().Insert(2, JsonSerializer.SerializeToNode(new { id = Guid.NewGuid(), invalidDrive = true }));
+            var json = original.ToJsonString();
+            await File.WriteAllTextAsync(paths.SettingsFile, json);
+            await File.WriteAllTextAsync(paths.SettingsFile + ".bak", JsonSerializer.Serialize(
+                new ManagerSettings { Revision = 8, Mounts = [Drive('V')] }, JsonSerializerOptions.Web));
+
+            using var store = new AtomicSettingsStore(paths);
+            var loaded = await store.LoadForRuntimeAsync();
+
+            Assert.True(loaded.Succeeded, loaded.Error?.Message);
+            var view = loaded.Value!;
+            Assert.Equal(9, view.Settings.Revision);
+            Assert.Equal(drives.Select(drive => drive.Id), view.Settings.Mounts.Select(drive => drive.Id));
+            Assert.Equal(3, Assert.Single(view.DriveIssues).EntryNumber);
+            Assert.Equal("settings.drive_repair_required", (await store.LoadAsync()).Error?.Code);
+            Assert.Equal("settings.drive_repair_required", (await store.SaveAsync(view.Settings, 9)).Error?.Code);
+            Assert.Equal(json, await File.ReadAllTextAsync(paths.SettingsFile));
+
+            Assert.True((await new RecoveryToolsService(paths).ExportSettingsAsync(exported)).Succeeded);
+            Assert.Equal(json, await File.ReadAllTextAsync(exported));
+        }
+        finally
+        {
+            File.Delete(exported);
+            if (Directory.Exists(paths.Root)) Directory.Delete(paths.Root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task RuntimeSkipsBothAmbiguousDrivesAndRetainsIndependentEntries()
+    {
+        var paths = TestPaths();
+        try
+        {
+            paths.EnsureCreated();
+            var first = Drive('R');
+            var other = Drive('U');
+            var settings = new ManagerSettings
+            {
+                Mounts = [first, first with { Id = Guid.NewGuid(), DisplayName = "Drive V" }, other],
+            };
+            await File.WriteAllTextAsync(paths.SettingsFile, JsonSerializer.Serialize(settings, JsonSerializerOptions.Web));
+            using var store = new AtomicSettingsStore(paths);
+
+            var loaded = await store.LoadForRuntimeAsync();
+
+            Assert.True(loaded.Succeeded, loaded.Error?.Message);
+            Assert.Equal(other.Id, Assert.Single(loaded.Value!.Settings.Mounts).Id);
+            Assert.Equal([1, 2], loaded.Value.DriveIssues.Select(issue => issue.EntryNumber));
+        }
+        finally { if (Directory.Exists(paths.Root)) Directory.Delete(paths.Root, recursive: true); }
+    }
+
+    [Fact]
+    public async Task CompleteImportRepairsCurrentPartialSettingsAndArchivesTheExactOriginal()
+    {
+        var paths = TestPaths();
+        try
+        {
+            paths.EnsureCreated();
+            var healthy = Drive('R');
+            var broken = Drive('S') with { Target = new MountTargetSettings() };
+            var original = new ManagerSettings { Revision = 9, Mounts = [healthy, broken] };
+            var serializer = new JsonSerializerOptions(JsonSerializerOptions.Web) { WriteIndented = true };
+            var raw = JsonSerializer.SerializeToUtf8Bytes(original, serializer);
+            await File.WriteAllBytesAsync(paths.SettingsFile, raw);
+            var source = Path.Combine(paths.Root, "repair.json");
+            await File.WriteAllBytesAsync(source, raw);
+            using var store = new AtomicSettingsStore(paths);
+
+            var invalid = await store.ImportWithBackupAsync(source);
+
+            Assert.Equal("settings.import_invalid", invalid.Error?.Code);
+            Assert.Empty(Directory.EnumerateFiles(paths.Root, "settings.pre-import-*.json"));
+            Assert.Equal(raw, await File.ReadAllBytesAsync(paths.SettingsFile));
+
+            var corrected = original with
+            {
+                Revision = 1,
+                Mounts = [healthy, broken with { Target = new MountTargetSettings { DriveLetter = 'S' } }],
+            };
+            await File.WriteAllTextAsync(source, JsonSerializer.Serialize(corrected, serializer));
+            var imported = await store.ImportWithBackupAsync(source);
+
+            Assert.True(imported.Succeeded, imported.Error?.Message);
+            var receipt = imported.Value!;
+            Assert.Equal(10, receipt.Settings.Revision);
+            Assert.Null(receipt.PreviousSettings);
+            var backup = Assert.Single(Directory.EnumerateFiles(paths.Root, "settings.pre-import-*.json"));
+            Assert.Equal(backup, receipt.PreviousFile);
+            Assert.Equal(raw, await File.ReadAllBytesAsync(backup));
+            var current = await store.LoadAsync();
+            Assert.True(current.Succeeded, current.Error?.Message);
+            Assert.Equal(10, current.Value!.Revision);
+            Assert.Equal(new[] { healthy.Id, broken.Id }, current.Value.Mounts.Select(drive => drive.Id));
+        }
+        finally { if (Directory.Exists(paths.Root)) Directory.Delete(paths.Root, recursive: true); }
     }
 
     [Theory]
@@ -192,4 +303,12 @@ public sealed class AtomicSettingsStoreTests
 
     private static ApplicationPaths TestPaths() => new(
         Path.Combine(Path.GetTempPath(), "rdrive-tests", Guid.NewGuid().ToString("N")));
+
+    private static MountSettings Drive(char letter) => new()
+    {
+        Id = Guid.NewGuid(),
+        DisplayName = $"Drive {letter}",
+        RemoteName = $"drive{letter}",
+        Target = new MountTargetSettings { DriveLetter = letter },
+    };
 }

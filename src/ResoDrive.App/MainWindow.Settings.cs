@@ -22,12 +22,18 @@ public partial class MainWindow
         {
             var result = await (
                 _store ?? throw new InvalidOperationException("Settings are not ready.")
-            ).LoadAsync();
-            if (!result.Succeeded || result.Value is null)
+            ).LoadForRuntimeAsync(_lifetimeCancellation.Token);
+            if (!result.Succeeded || result.Value is not { } runtime)
                 throw new InvalidOperationException(
                     result.Error?.Message ?? "Settings could not be loaded."
                 );
-            _settings = result.Value;
+            _settings = runtime.Settings;
+            foreach (var issue in runtime.DriveIssues)
+            {
+                _model.AddLogEntry($"Drive entry {issue.EntryNumber} needs repair",
+                    $"{RecoveryToolsService.Sanitize(issue.Message)} The original entry is preserved in settings.json and in settings exports.",
+                    LogSeverity.Error);
+            }
         }
         finally
         {

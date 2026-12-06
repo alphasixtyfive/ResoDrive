@@ -10,41 +10,50 @@ using System.Text.Json;
 
 namespace ResoDrive.Windows;
 
-internal sealed record VfsStatusObservation(VfsTransferStatus? Status, CacheMetadataException? MetadataError = null, string? Issue = null);
+internal sealed record VfsStatusObservation(VfsTransferStatus? Status, CacheMetadataException? MetadataError = null,
+    string? Issue = null, DirtyCacheStatus? Metadata = null);
 
 internal static class VfsStatusReader
 {
     // Never send control credentials through a proxy or follow a redirect.
-    private static readonly HttpClient Client = new(new SocketsHttpHandler
-    {
-        UseProxy = false, AllowAutoRedirect = false
-    }) { Timeout = TimeSpan.FromSeconds(3) };
+    internal static HttpClient CreateClient(int processId) =>
+        new(RcloneLoopbackTransport.CreateHandler(processId)) { Timeout = TimeSpan.FromSeconds(3) };
 
     internal static async Task<VfsTransferStatus?> ReadAsync(string address, string user, string password,
-        string managedCacheRoot, CancellationToken cancellationToken)
-        => (await ObserveAsync(address, user, password, managedCacheRoot, cancellationToken).ConfigureAwait(false)).Status;
+        string managedCacheRoot, int processId, CancellationToken cancellationToken)
+        => (await ObserveAsync(address, user, password, managedCacheRoot, processId, cancellationToken).ConfigureAwait(false)).Status;
 
     internal static async Task<VfsStatusObservation> ObserveAsync(string address, string user, string password,
-        string managedCacheRoot, CancellationToken cancellationToken)
+        string managedCacheRoot, int processId, CancellationToken cancellationToken)
+    {
+        using var client = CreateClient(processId);
+        return await ObserveAsync(address, user, password, managedCacheRoot, client, previousMetadata: null,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task<VfsStatusObservation> ObserveAsync(string address, string user, string password,
+        string managedCacheRoot, HttpClient client, DirtyCacheStatus? previousMetadata, CancellationToken cancellationToken)
     {
         var uri = ControlEndpoint(address);
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(3));
-            var statisticsTask = ReadControlReplyAsync(uri, "vfs/stats", user, password, timeout.Token);
-            var queueTask = ReadControlReplyAsync(uri, "vfs/queue", user, password, timeout.Token);
-            var coreTask = ReadControlReplyAsync(uri, "core/stats", user, password, timeout.Token);
+            var statisticsTask = ReadControlReplyAsync(client, uri, "vfs/stats", user, password, timeout.Token);
+            var queueTask = ReadControlReplyAsync(client, uri, "vfs/queue", user, password, timeout.Token);
+            var coreTask = ReadControlReplyAsync(client, uri, "core/stats", user, password, timeout.Token);
             await Task.WhenAll(statisticsTask, queueTask, coreTask).ConfigureAwait(false);
             if (statisticsTask.Result.Body is not { } statistics)
                 return new(null, Issue: "rclone could not supply cache statistics. " + statisticsTask.Result.Issue);
-            if (queueTask.Result.Body is not { } queue)
+            var queue = queueTask.Result.Body;
+            if (queue is null && !queueTask.Result.Oversized)
                 return new(null, Issue: "rclone could not supply the upload queue. " + queueTask.Result.Issue);
-            if (coreTask.Result.Body is not { } core)
+            var core = coreTask.Result.Body;
+            if (core is null && !coreTask.Result.Oversized)
                 return new(null, Issue: "rclone could not supply transfer statistics. " + coreTask.Result.Issue);
-            var dirty = await Task.Run(() => DirtyCacheReader.ReadFromStatistics(statistics, managedCacheRoot, timeout.Token), timeout.Token)
+            var dirty = await Task.Run(() => DirtyCacheReader.ReadFromStatistics(statistics, managedCacheRoot, previousMetadata, timeout.Token), timeout.Token)
                 .ConfigureAwait(false);
-            return new(VfsTransferStatus.ParseComplete(statistics, queue, core, dirty));
+            return new(VfsTransferStatus.ParseComplete(statistics, queue, core, dirty), Metadata: dirty);
         }
         catch (CacheMetadataException exception) { return new(null, exception); }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -64,13 +73,13 @@ internal static class VfsStatusReader
 
     internal static async Task<string?> VerifyControlProcessAsync(PersistedMountControl control, CancellationToken cancellationToken)
     {
-        var reply = await SendRecoveryCommandAsync(control.Address, "core/pid", control.User, control.Password, cancellationToken).ConfigureAwait(false);
+        var reply = await SendRecoveryCommandAsync(control, "core/pid", cancellationToken).ConfigureAwait(false);
         // A recovering rclone can briefly refuse or lose a connection. Retry
         // only this read-only probe, with the same overall recovery budget.
         if (reply.MayBeTemporary)
         {
             await Task.Delay(250, cancellationToken).ConfigureAwait(false);
-            reply = await SendRecoveryCommandAsync(control.Address, "core/pid", control.User, control.Password, cancellationToken).ConfigureAwait(false);
+            reply = await SendRecoveryCommandAsync(control, "core/pid", cancellationToken).ConfigureAwait(false);
         }
         if (reply.Issue is not null) return "The rclone process ID request failed. " + reply.Issue;
         try
@@ -85,32 +94,34 @@ internal static class VfsStatusReader
         catch (JsonException) { return "The rclone process ID response was invalid JSON."; }
     }
 
-    internal static async Task<bool> RequestQuitAsync(string address, string user, string password,
-        CancellationToken cancellationToken) =>
-        (await SendRecoveryCommandAsync(ControlEndpoint(address), "core/quit", user, password, cancellationToken).ConfigureAwait(false)).Issue is null;
+    internal static async Task<bool> RequestQuitAsync(string address, string user, string password, int processId,
+        CancellationToken cancellationToken) => (await SendRecoveryCommandAsync(
+            ControlEndpoint(address), "core/quit", user, password, processId, cancellationToken).ConfigureAwait(false)).Issue is null;
 
     internal static async Task<(string? Issue, bool MayHaveReachedProcess)> RequestRecoveryQuitAsync(
         PersistedMountControl control, CancellationToken cancellationToken)
     {
-        var reply = await SendRecoveryCommandAsync(control.Address, "core/quit", control.User, control.Password, cancellationToken).ConfigureAwait(false);
+        var reply = await SendRecoveryCommandAsync(control, "core/quit", cancellationToken).ConfigureAwait(false);
         return (reply.Issue, reply.MayHaveReachedProcess);
     }
 
-    private readonly record struct ControlReply(string? Body, string? Issue, bool MayBeTemporary = false, bool MayHaveReachedProcess = false);
+    private readonly record struct ControlReply(string? Body, string? Issue, bool MayBeTemporary = false,
+        bool MayHaveReachedProcess = false, bool Oversized = false);
 
-    private static Task<ControlReply> SendRecoveryCommandAsync(string address, string method, string user, string password,
-        CancellationToken cancellationToken) => TryControlEndpoint(address, out var endpoint)
-        ? SendRecoveryCommandAsync(endpoint, method, user, password, cancellationToken)
+    private static Task<ControlReply> SendRecoveryCommandAsync(PersistedMountControl control, string method,
+        CancellationToken cancellationToken) => TryControlEndpoint(control.Address, out var endpoint)
+        ? SendRecoveryCommandAsync(endpoint, method, control.User, control.Password, control.ProcessId, cancellationToken)
         : Task.FromResult(new ControlReply(null, "The saved rclone control address is invalid."));
 
     private static async Task<ControlReply> SendRecoveryCommandAsync(Uri endpoint, string method, string user, string password,
-        CancellationToken cancellationToken)
+        int processId, CancellationToken cancellationToken)
     {
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(3));
-            return await ReadControlReplyAsync(endpoint, method, user, password, timeout.Token).ConfigureAwait(false);
+            using var client = CreateClient(processId);
+            return await ReadControlReplyAsync(client, endpoint, method, user, password, timeout.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -118,6 +129,8 @@ internal static class VfsStatusReader
         }
         catch (HttpRequestException exception)
         {
+            if (exception.InnerException is RcloneControlIdentityException identity)
+                return new(null, identity.Message);
             var socketError = (exception.InnerException as SocketException)?.SocketErrorCode;
             return new(null, ControlConnectionIssue(exception),
                 MayBeTemporary: exception.HttpRequestError is HttpRequestError.ConnectionError or HttpRequestError.ResponseEnded,
@@ -131,7 +144,8 @@ internal static class VfsStatusReader
     }
 
     private static string ControlConnectionIssue(HttpRequestException exception) =>
-        $"The rclone control connection failed ({(exception.InnerException as SocketException)?.SocketErrorCode.ToString() ?? exception.HttpRequestError.ToString()}).";
+        exception.InnerException is RcloneControlIdentityException identity ? identity.Message :
+            $"The rclone control connection failed ({(exception.InnerException as SocketException)?.SocketErrorCode.ToString() ?? exception.HttpRequestError.ToString()}).";
 
     private static Uri ControlEndpoint(string address) => TryControlEndpoint(address, out var endpoint)
         ? endpoint : throw new ArgumentException("The control endpoint must be IPv4 loopback.", nameof(address));
@@ -141,10 +155,11 @@ internal static class VfsStatusReader
         endpoint.IsLoopback && endpoint.Host == "127.0.0.1" && endpoint.UserInfo.Length == 0 &&
         endpoint.AbsolutePath == "/" && endpoint.Query.Length == 0 && endpoint.Fragment.Length == 0;
 
-    private static async Task<ControlReply> ReadControlReplyAsync(Uri endpoint, string method, string user, string password, CancellationToken token)
+    private static async Task<ControlReply> ReadControlReplyAsync(HttpClient client, Uri endpoint, string method, string user,
+        string password, CancellationToken token)
     {
         using var request = ControlRequest(endpoint, method, user, password);
-        using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
             var code = (int)response.StatusCode;
@@ -156,7 +171,8 @@ internal static class VfsStatusReader
         }
         await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
         var body = await ReadResponseAsync(stream, token).ConfigureAwait(false);
-        return new(body, body is null ? "The rclone control response exceeded the size limit." : null, MayHaveReachedProcess: true);
+        return new(body, body is null ? "The rclone control response exceeded the size limit." : null,
+            MayHaveReachedProcess: true, Oversized: body is null);
     }
 
     private static HttpRequestMessage ControlRequest(Uri endpoint, string method, string user, string password) =>

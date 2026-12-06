@@ -37,7 +37,7 @@ public sealed class VfsTransferStatusTests
     [Fact]
     public async Task ControlCredentialsCannotBeSentToRemoteServers() =>
         await Assert.ThrowsAsync<ArgumentException>(() =>
-            VfsStatusReader.ReadAsync("example.com:1234", "user", "secret", Path.GetTempPath(), CancellationToken.None));
+            VfsStatusReader.ReadAsync("example.com:1234", "user", "secret", Path.GetTempPath(), Environment.ProcessId, CancellationToken.None));
 
     [Theory]
     [InlineData("example.com:1234")]
@@ -47,7 +47,7 @@ public sealed class VfsTransferStatusTests
     [InlineData("user@127.0.0.1:1234")]
     public async Task QuitUsesTheSameStrictLoopbackBoundary(string address) =>
         await Assert.ThrowsAsync<ArgumentException>(() =>
-            VfsStatusReader.RequestQuitAsync(address, "user", "secret", CancellationToken.None));
+            VfsStatusReader.RequestQuitAsync(address, "user", "secret", Environment.ProcessId, CancellationToken.None));
 
     [Fact]
     public async Task CancelledQuitDoesNotSendARequest()
@@ -55,7 +55,7 @@ public sealed class VfsTransferStatusTests
         using var source = new CancellationTokenSource();
         source.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            VfsStatusReader.RequestQuitAsync("127.0.0.1:1", "user", "secret", source.Token));
+            VfsStatusReader.RequestQuitAsync("127.0.0.1:1", "user", "secret", Environment.ProcessId, source.Token));
     }
 
     [Fact]

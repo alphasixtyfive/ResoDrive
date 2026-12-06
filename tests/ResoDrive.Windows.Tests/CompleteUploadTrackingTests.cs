@@ -153,6 +153,48 @@ public sealed class CompleteUploadTrackingTests
     }
 
     [Fact]
+    public void AnUnsafeDisplayNameDoesNotDiscardOtherFilesOrThePendingCounts()
+    {
+        var status = VfsTransferStatus.ParseComplete(Statistics(),
+            Queue(Queued("remote:relative", tries: 1), Queued("visible.txt")), Core(), Dirty());
+
+        Assert.Equal(2, status.Queued);
+        Assert.Equal(1, status.Errors);
+        Assert.Equal("visible.txt", Assert.Single(status.Files).RelativePath);
+        Assert.True(status.DetailsTruncated);
+        Assert.Null(status.BytesRemaining);
+        Assert.True(new MountUploadObservation(status, null).BlocksStop);
+    }
+
+    [Fact]
+    public void UnnamedDirectUploadRemainsPendingWithCachingOff()
+    {
+        var status = VfsTransferStatus.ParseComplete(Statistics(mode: 0),
+            "{}", Core([Active("../unusable.txt")]), Dirty());
+
+        Assert.Equal(1, status.Uploading);
+        Assert.Empty(status.Files);
+        Assert.True(status.DetailsTruncated);
+        Assert.True(new MountUploadObservation(status, null).BlocksStop);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(12_000)]
+    public void OversizedQueueKeepsReportedCountsWithoutAuthorizingACleanStop(long queued)
+    {
+        var status = VfsTransferStatus.ParseComplete(Statistics(queued: queued), queueJson: null, Core(), Dirty());
+        var observation = new MountUploadObservation(status, null);
+        var snapshot = new MountSnapshot { MountId = MountId.New(), UploadRecoveryRequired = true }.WithTransfers(observation);
+
+        Assert.Equal(queued, snapshot.UploadsQueued);
+        Assert.True(observation.BlocksStop);
+        Assert.True(snapshot.UploadStatusStale);
+        Assert.True(snapshot.UploadDetailsTruncated);
+        Assert.True(snapshot.UploadRecoveryRequired);
+    }
+
+    [Fact]
     public void FullBytesDoNotMeanServerAcceptedTheUpload()
     {
         var status = VfsTransferStatus.ParseComplete(Statistics(), Queue(), Core([Active(bytes: 100)]), Dirty());

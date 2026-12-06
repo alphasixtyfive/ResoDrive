@@ -25,7 +25,6 @@ namespace ResoDrive.App;
 public partial class MainWindow : WpfWindow
 #pragma warning restore CA1001
 {
-    private const int MaximumAutomaticHostRecoveryAttempts = 3;
     private readonly ApplicationPaths _paths = new();
     private readonly AccountDataGuard _accountData = new(new ApplicationPaths());
     private readonly ShellViewModel _model = new();
@@ -48,7 +47,6 @@ public partial class MainWindow : WpfWindow
     private int _componentStatusGeneration;
     private bool _hostUnavailableReported;
     private bool _hostRecoveryBusy;
-    private int _hostRecoveryAttempts;
     private readonly HashSet<string> _activeUiActions = new(StringComparer.Ordinal);
     private WindowState _windowStateBeforeMinimize = WindowState.Normal;
     private readonly bool _startInBackground;
@@ -296,7 +294,7 @@ public partial class MainWindow : WpfWindow
         if (!hostReady)
         {
             var detail = response.InitializationErrorMessage ?? response.ErrorMessage;
-            ShowHostInterrupted(detail, recoveryExhausted: false);
+            ShowHostInterrupted(detail, CanRetryHost(response));
             _model.AddLogEntry(
                 "Background host unavailable",
                 detail ?? "The host did not respond.",

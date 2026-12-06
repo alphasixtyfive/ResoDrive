@@ -5,8 +5,13 @@ namespace ResoDrive.Windows;
 
 public sealed partial class RcloneMountCoordinator
 {
+    private static readonly TimeSpan MaximumReadinessObservationGap = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan RecoverUnavailableDriveAfter = TimeSpan.FromMinutes(2);
+    // Keep reuse inside the host's ten-second session protection horizon.
+    private static readonly TimeSpan MetadataDisplayPollInterval = TimeSpan.FromSeconds(8);
     private readonly object _healthGate = new();
     private readonly Dictionary<MountId, Task> _healthChecks = [];
+    internal TimeProvider MountHealthClock { get; init; } = TimeProvider.System;
 
     public async Task<OperationResult> CheckPendingUploadsForMountAsync(MountId id, CancellationToken token = default)
     {
@@ -125,18 +130,14 @@ public sealed partial class RcloneMountCoordinator
             if (session.Stopping || ProcessTermination.HasExitedOrUnavailable(session.Process))
                 return;
             var ready = await ProbeReadyAsync(session, cancellationToken).ConfigureAwait(false);
-            var transfers = await ReadTransfersAsync(session, cancellationToken).ConfigureAwait(false);
+            var transfers = await ReadTransfersAsync(session, allowCachedMetadata: true, cancellationToken).ConfigureAwait(false);
             if (session.Stopping || ProcessTermination.HasExitedOrUnavailable(session.Process))
                 return;
             var snapshot = Snapshot(session.Definition, ready && !transfers.HasCacheError ? MountLifecycle.Mounted : MountLifecycle.Degraded,
                 ready
                     ? transfers.Description
-                    : "Drive is not responding. " + transfers.Description + ". Checking again automatically") with
-            {
-                CacheRecoverySuggested = session.IsRecovered && !ready && session.Control is not null &&
-                    _recovery.Find(session.Definition.Id)?.MetadataPath is not null
-            };
-            PublishTransfers(session, snapshot, transfers);
+                    : "Drive is not responding. " + transfers.Description + ". Checking again automatically");
+            PublishTransfers(session, snapshot, transfers, ready);
         }
         catch (Exception exception) when (Expected(exception))
         {
@@ -147,17 +148,34 @@ public sealed partial class RcloneMountCoordinator
         finally { gate.Release(); }
     }
 
-    private async Task<MountUploadObservation> ReadTransfersAsync(Session session, CancellationToken cancellationToken)
+    private Task<MountUploadObservation> ReadTransfersAsync(Session session, CancellationToken cancellationToken) =>
+        ReadTransfersAsync(session, allowCachedMetadata: false, cancellationToken);
+
+    private async Task<MountUploadObservation> ReadTransfersAsync(Session session, bool allowCachedMetadata,
+        CancellationToken cancellationToken)
     {
         await session.TransferGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            var watching = _cacheWatcher.EnsureWatching();
             var generation = Volatile.Read(ref session.CacheGeneration);
             var previousTransfers = session.LastTransfers;
-            var observation = session.Control is { } control && !ProcessTermination.HasExitedOrUnavailable(session.Process)
-                ? await VfsStatusReader.ObserveAsync(control.Address, control.User, control.Password, _paths.Cache, cancellationToken).ConfigureAwait(false)
+            // Only the display poll may reuse a recent scan. Stop, exit and
+            // recovery still require a fresh filesystem observation.
+            var cachedMetadata = allowCachedMetadata && watching && session.MetadataSample is { } sample &&
+                sample.Generation == generation && MountHealthClock.GetElapsedTime(sample.Timestamp) < MetadataDisplayPollInterval
+                ? sample.Value : null;
+            var observation = session.Control is { } control && session.ControlClient is { } client &&
+                !ProcessTermination.HasExitedOrUnavailable(session.Process)
+                ? await VfsStatusReader.ObserveAsync(control.Address, control.User, control.Password, _paths.Cache,
+                    client, cachedMetadata, cancellationToken).ConfigureAwait(false)
                 : new VfsStatusObservation(null);
             var current = observation.Status;
+            if (observation.Metadata is not { } metadataRead || current is null) session.MetadataSample = null;
+            else if (!ReferenceEquals(metadataRead, cachedMetadata))
+                session.MetadataSample = (metadataRead, generation, MountHealthClock.GetTimestamp(), current.ObservedAt);
+            else if (current is not null && session.MetadataSample is { } reused)
+                current = current with { ObservedAt = reused.ObservedAt };
             if (observation.MetadataError is not null) session.CacheMetadataInvalid = true;
             else if (current is not null) session.CacheMetadataInvalid = false;
             if (current is not null)
@@ -169,7 +187,8 @@ public sealed partial class RcloneMountCoordinator
                 await _recovery.RecordAsync(session.Definition, current.MetadataPath, cancellationToken).ConfigureAwait(false);
                 // A changing cache prevents a safe-stop verdict, but does not erase
                 // the transfer counters just measured from the local control API.
-                if (generation != Volatile.Read(ref session.CacheGeneration))
+                if (generation != Volatile.Read(ref session.CacheGeneration) ||
+                    current.UsesDiskCache && (!watching || !_cacheWatcher.IsWatching))
                 {
                     var changed = new MountUploadObservation(current, previousTransfers) { Generation = generation }.DuringCacheChange();
                     session.LastTransfers = changed.Current ?? changed.LastKnown;
@@ -183,7 +202,7 @@ public sealed partial class RcloneMountCoordinator
         finally { session.TransferGate.Release(); }
     }
 
-    private void PublishTransfers(Session session, MountSnapshot snapshot, MountUploadObservation observation)
+    private void PublishTransfers(Session session, MountSnapshot snapshot, MountUploadObservation observation, bool? ready = null)
     {
         lock (session.StatusGate)
         {
@@ -196,20 +215,41 @@ public sealed partial class RcloneMountCoordinator
                 observation = observation.DuringCacheChange();
                 session.LastTransfers = observation.Current ?? observation.LastKnown;
             }
+            var duration = ObserveReadiness(session, ready == true && observation.HasCacheError ? null : ready);
+            if (ready == true && _restartAttempts.ContainsKey(snapshot.MountId) &&
+                _definitions.TryGetValue(snapshot.MountId, out var definition) &&
+                duration >= definition.Restart.MaximumDelay * 2)
+            {
+                _restartAttempts.TryRemove(snapshot.MountId, out _);
+            }
+            // A failed readiness check can mean network loss. Offer a deliberate
+            // recovery only after sustained trouble and a fresh clean disk-cache
+            // observation. Confirmed recovery still rechecks before sending quit.
+            if (ready == false && session.Control is not null &&
+                _recovery.Find(snapshot.MountId)?.MetadataPath is not null &&
+                (session.IsRecovered || duration >= RecoverUnavailableDriveAfter && !observation.BlocksStop &&
+                    observation.Current is { UsesDiskCache: true, MetadataPath: not null }))
+                snapshot = snapshot with { CacheRecoverySuggested = true };
             Publish(snapshot.WithTransfers(observation));
         }
     }
 
-    private void CacheChanged(object sender, FileSystemEventArgs args)
+    private TimeSpan ObserveReadiness(Session session, bool? ready)
     {
-        var metadataRoot = Path.Combine(_paths.Cache, "vfsMeta") + Path.DirectorySeparatorChar;
-        if (args.FullPath.StartsWith(metadataRoot, StringComparison.OrdinalIgnoreCase) ||
-            args.FullPath.Equals(Path.TrimEndingDirectorySeparator(metadataRoot), StringComparison.OrdinalIgnoreCase) ||
-            args is RenamedEventArgs renamed && renamed.OldFullPath.StartsWith(metadataRoot, StringComparison.OrdinalIgnoreCase))
-            InvalidateUploadStatus(args.FullPath, (args as RenamedEventArgs)?.OldFullPath);
+        if (ready is not bool observed)
+        {
+            session.ReadinessWindow = null;
+            return TimeSpan.Zero;
+        }
+        var now = MountHealthClock.GetTimestamp();
+        // A long interruption in observations provides no evidence about the drive
+        // during suspension or a blocked health check.
+        var began = session.ReadinessWindow is { } previous && previous.Ready == observed &&
+            MountHealthClock.GetElapsedTime(previous.Last, now) <= MaximumReadinessObservationGap
+            ? previous.Began : now;
+        session.ReadinessWindow = (observed, began, now);
+        return MountHealthClock.GetElapsedTime(began, now);
     }
-
-    private void CacheWatcherError(object sender, ErrorEventArgs args) => InvalidateUploadStatus();
 
     private void InvalidateUploadStatus(string? changedPath = null, string? oldPath = null)
     {

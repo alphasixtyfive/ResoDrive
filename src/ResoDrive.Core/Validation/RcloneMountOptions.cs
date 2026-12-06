@@ -6,6 +6,7 @@ public sealed class RcloneMountOptions
     public const string CacheModeOption = "--vfs-cache-mode";
     public const string CacheSizeOption = "--vfs-cache-max-size";
     public const string CacheAgeOption = "--vfs-cache-max-age";
+    private const string MinimumFreeSpaceOption = "--vfs-cache-min-free-space";
     public const string LegacyCacheMode = "writes";
     private static readonly string[] ControlOptions =
         [CacheModeOption, CacheSizeOption, CacheAgeOption, "--network-mode"];
@@ -33,9 +34,13 @@ public sealed class RcloneMountOptions
     public static string[] ForNewMount(IReadOnlyList<string> arguments)
     {
         ArgumentNullException.ThrowIfNull(arguments);
-        return HasOption(arguments, CacheModeOption)
-            ? arguments.ToArray()
-            : [.. arguments, CacheModeOption + "=full"];
+        var options = new List<string>(arguments);
+        if (!HasOption(arguments, CacheModeOption)) options.Add(CacheModeOption + "=full");
+        if (string.Equals(Value(arguments, CacheModeOption), "off", StringComparison.OrdinalIgnoreCase))
+            return options.ToArray();
+        if (!HasOption(arguments, CacheSizeOption)) options.Add(CacheSizeOption + "=10G");
+        if (!HasOption(arguments, MinimumFreeSpaceOption)) options.Add(MinimumFreeSpaceOption + "=5G");
+        return options.ToArray();
     }
 
     public static bool IsControlOption(string argument) =>
@@ -49,7 +54,7 @@ public sealed class RcloneMountOptions
         for (var index = 0; index < arguments.Count; index++)
         {
             var token = arguments[index];
-            if (!Name(token).Equals(option, StringComparison.OrdinalIgnoreCase)) continue;
+            if (token is null || !Name(token).Equals(option, StringComparison.OrdinalIgnoreCase)) continue;
             var separator = token.IndexOf('=');
             return separator >= 0 ? token[(separator + 1)..] :
                 index + 1 < arguments.Count ? arguments[index + 1] : null;

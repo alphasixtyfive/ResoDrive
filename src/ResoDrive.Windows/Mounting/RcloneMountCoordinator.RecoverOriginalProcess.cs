@@ -41,7 +41,7 @@ public sealed partial class RcloneMountCoordinator
 
             var session = _sessions.GetValueOrDefault(id);
             if (session is not null && !ProcessTermination.HasExitedOrUnavailable(session.Process) &&
-                (!session.IsRecovered || await ProbeReadyAsync(session, token).ConfigureAwait(false)))
+                await ProbeReadyAsync(session, token).ConfigureAwait(false))
                 return Result.Success(true);
 
             using var preflight = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -113,7 +113,7 @@ public sealed partial class RcloneMountCoordinator
 
         var generation = session is null ? 0 : Volatile.Read(ref session.CacheGeneration);
         var observation = await VfsStatusReader.ObserveAsync(control.Address, control.User, control.Password,
-            _paths.Cache, preflight).ConfigureAwait(false);
+            _paths.Cache, owner.ProcessId, preflight).ConfigureAwait(false);
         if (MountOwnershipStore.HasConfirmedExit(identity, out _)) return Result.Success(false);
         if (observation.MetadataError is not null)
             return PreviousCacheUnverified("The previous drive has unreadable cache metadata.");

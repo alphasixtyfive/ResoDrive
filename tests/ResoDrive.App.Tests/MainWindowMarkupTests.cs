@@ -417,7 +417,6 @@ public sealed class MainWindowMarkupTests
         Assert.DoesNotContain("UpdateRclone_Click(sender, e)", source, StringComparison.Ordinal);
         Assert.Contains("private async Task InstallApplicationUpdateAsync()", source, StringComparison.Ordinal);
         Assert.Contains("private async Task UpdateRcloneAsync()", source, StringComparison.Ordinal);
-        Assert.Contains("MaximumAutomaticHostRecoveryAttempts = 3", source, StringComparison.Ordinal);
         Assert.Contains("AutomationEvents.LiveRegionChanged", source, StringComparison.Ordinal);
         Assert.Contains("SetProgressText(ApplicationUpdateStatusText", source, StringComparison.Ordinal);
         Assert.Contains("announce: false", source, StringComparison.Ordinal);

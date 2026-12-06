@@ -4,6 +4,7 @@ namespace ResoDrive.Windows;
 
 internal sealed record MountUploadObservation(VfsTransferStatus? Current, VfsTransferStatus? LastKnown, bool Checking = false)
 {
+    internal bool VerificationIncomplete => Current is null || Current.VerificationIncomplete || Checking;
     internal long Generation { get; init; }
     internal bool CacheMetadataInvalid { get; init; }
     internal MountUploadObservation DuringCacheChange() => this with
@@ -28,7 +29,7 @@ internal static class MountUploadSnapshot
         return snapshot with
         {
             UploadsQueued = status?.Queued, UploadsInProgress = status?.Uploading,
-            UploadStatusStale = observation.Current is null || observation.Checking, UploadsDirty = status?.Dirty,
+            UploadStatusStale = observation.VerificationIncomplete, UploadsDirty = status?.Dirty,
             UploadStatusChecking = observation.Checking,
             CacheMetadataInvalid = observation.CacheMetadataInvalid,
             UploadErrors = status is null ? null : Math.Max(status.Errors, status.OutOfSpace ? 1 : 0),
@@ -37,7 +38,7 @@ internal static class MountUploadSnapshot
             UploadEtaSeconds = observation.Checking ? null : observation.Current?.EtaSeconds,
             Uploads = status?.Files ?? [], UploadDetailsTruncated = status?.DetailsTruncated ?? false,
             UploadObservedAt = status?.ObservedAt,
-            UploadRecoveryRequired = snapshot.UploadRecoveryRequired && (observation.Current is null || observation.Checking)
+            UploadRecoveryRequired = snapshot.UploadRecoveryRequired && observation.VerificationIncomplete
         };
     }
 }

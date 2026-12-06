@@ -123,7 +123,8 @@ internal sealed class TransfersViewModel : NotifyBase
         }
 
         if (status.UploadDetailsTruncated || files.Count > visibleFiles.Length)
-            rows.Add(new($"{mount.Id}:more", mount.Name, "More files pending"));
+            rows.Add(new($"{mount.Id}:more", mount.Name, fileStatusUnavailable
+                ? "Some upload details are unavailable" : "More files pending"));
         var errors = UploadPresentation.Errors(status);
         if (errors > 0 && !visibleFiles.Any(file => file.State == MountUploadState.Retrying))
             rows.Add(new($"{mount.Id}:errors", mount.Name,

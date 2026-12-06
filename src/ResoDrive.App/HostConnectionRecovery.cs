@@ -4,11 +4,29 @@ namespace ResoDrive.App;
 
 // Used on the window's dispatcher: suspend before a deliberate host shutdown so
 // an older probe cannot mistake it for a crash and launch another host.
-internal sealed class HostConnectionRecovery(CancellationToken lifetime) : IDisposable
+internal sealed class HostConnectionRecovery(CancellationToken lifetime, TimeProvider? timeProvider = null) : IDisposable
 {
+    private static readonly TimeSpan MaximumRetryDelay = TimeSpan.FromMinutes(5);
+    private readonly TimeProvider _clock = timeProvider ?? TimeProvider.System;
     private CancellationTokenSource _attempts = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+    private long _lastFailure;
+    private TimeSpan _retryDelay;
+
     public bool IsSuspended { get; private set; }
     public CancellationToken Token => _attempts.Token;
+
+    internal bool ShouldAttemptRecovery => !IsSuspended && !lifetime.IsCancellationRequested &&
+        (_retryDelay == TimeSpan.Zero || _clock.GetElapsedTime(_lastFailure) >= _retryDelay);
+
+    internal void RecordRecoveryFailure()
+    {
+        _lastFailure = _clock.GetTimestamp();
+        _retryDelay = _retryDelay == TimeSpan.Zero
+            ? TimeSpan.FromSeconds(2)
+            : TimeSpan.FromTicks(Math.Min(_retryDelay.Ticks * 2, MaximumRetryDelay.Ticks));
+    }
+
+    internal void ResetRecoveryBackoff() => _retryDelay = TimeSpan.Zero;
 
     public void Suspend()
     {

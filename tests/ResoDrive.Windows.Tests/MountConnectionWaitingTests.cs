@@ -293,7 +293,9 @@ public sealed class MountConnectionWaitingTests
             Directory.CreateDirectory(Metadata);
             await File.WriteAllTextAsync(Path.Combine(Metadata, "file"), dirty ? "{\"Dirty\":true,\"Size\":20}" : "{\"Dirty\":false,\"Size\":20}");
             var recovery = (MountRecoveryStore)typeof(RcloneMountCoordinator).GetField("_recovery", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(Coordinator)!;
-            await recovery.RecordAsync(differentIdentity ? Definition with { RemoteName = "earlier" } : Definition, Metadata, CancellationToken.None);
+            var fingerprint = "file:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(await File.ReadAllBytesAsync(Paths.ConfigFile)));
+            await recovery.RecordAsync(differentIdentity ? Definition with { RemoteName = "earlier" } : Definition,
+                Metadata, CancellationToken.None, fingerprint);
         }
         public async ValueTask DisposeAsync() { await Coordinator.DisposeAsync(); Directory.Delete(Paths.Root, true); }
     }

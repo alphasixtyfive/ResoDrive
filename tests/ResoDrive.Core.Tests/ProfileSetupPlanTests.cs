@@ -63,7 +63,7 @@ public sealed class ProfileSetupPlanTests
             }, Catalog, "Storage");
 
         var mount = Assert.IsType<ResoDrive.Core.Settings.MountSettings>(result.Value);
-        Assert.Equal(["--poll-interval=30s", "--vfs-cache-mode=full"], mount.Arguments);
+        Assert.Equal(["--poll-interval=30s", "--vfs-cache-mode=full", "--vfs-cache-max-size=10G", "--vfs-cache-min-free-space=5G"], mount.Arguments);
         Assert.DoesNotContain("--contimeout", mount.Arguments);
     }
 
@@ -80,7 +80,8 @@ public sealed class ProfileSetupPlanTests
                 MountArguments = []
             }, Catalog, "Storage");
 
-        Assert.Equal(["--vfs-cache-mode=full"], Assert.IsType<ResoDrive.Core.Settings.MountSettings>(result.Value).Arguments);
+        Assert.Equal(["--vfs-cache-mode=full", "--vfs-cache-max-size=10G", "--vfs-cache-min-free-space=5G"],
+            Assert.IsType<ResoDrive.Core.Settings.MountSettings>(result.Value).Arguments);
     }
 
     [Fact]

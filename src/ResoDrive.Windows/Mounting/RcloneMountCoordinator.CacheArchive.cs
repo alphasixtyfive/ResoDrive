@@ -35,10 +35,33 @@ public sealed partial class RcloneMountCoordinator
         // may rely on scopes of other live drives and the current configuration.
         if (_recovery.Find(id) is { MetadataPath: not null })
         {
+            if (await CanReplayChangedOfflineCacheAsync(id, token).ConfigureAwait(false))
+                return await StartAsync(id, token).ConfigureAwait(false);
             var archive = await ArchiveOfflineCacheAsync(id, token).ConfigureAwait(false);
             if (!archive.Succeeded) return archive;
         }
         return await StartAsync(id, token).ConfigureAwait(false);
+    }
+
+    private async Task<bool> CanReplayChangedOfflineCacheAsync(MountId id, CancellationToken token)
+    {
+        var gate = OperationGate(id);
+        await gate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            if (!_definitions.TryGetValue(id, out var definition) ||
+                _recovery.Find(id) is not { CredentialScope: not null, MetadataPath: not null } entry ||
+                !MountRecoveryStore.MayReplay(entry, definition))
+                return false;
+
+            var configuration = await ReadMountConfigurationAsync(definition, token).ConfigureAwait(false);
+            // Start rechecks the scope and physical cache before launching. The
+            // explicit archive remains available when compatibility is unknown.
+            return !MountRecoveryStore.MatchesRecordedConfiguration(entry, definition, configuration) &&
+                MountRecoveryStore.CanReplayWithChanges(entry, definition, configuration);
+        }
+        catch (Exception exception) when (Expected(exception)) { return false; }
+        finally { gate.Release(); }
     }
 
     public async Task<OperationResult> ArchiveOfflineCacheAsync(MountId id, CancellationToken token = default)

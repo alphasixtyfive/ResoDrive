@@ -5,6 +5,35 @@ namespace ResoDrive.App.Tests;
 public sealed class HostConnectionRecoveryTests
 {
     [Fact]
+    public void AutomaticRecoveryKeepsRetryingAndCapsItsDelay()
+    {
+        var clock = new RecoveryClock();
+        using var recovery = new HostConnectionRecovery(CancellationToken.None, clock);
+        foreach (var seconds in new[] { 2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 300 })
+        {
+            Assert.True(recovery.ShouldAttemptRecovery);
+            recovery.RecordRecoveryFailure();
+            clock.Advance(TimeSpan.FromSeconds(seconds - 1));
+            Assert.False(recovery.ShouldAttemptRecovery);
+            clock.Advance(TimeSpan.FromSeconds(1));
+        }
+        Assert.True(recovery.ShouldAttemptRecovery);
+        recovery.RecordRecoveryFailure();
+        recovery.ResetRecoveryBackoff();
+        Assert.True(recovery.ShouldAttemptRecovery);
+        recovery.Suspend();
+        Assert.False(recovery.ShouldAttemptRecovery);
+    }
+
+    private sealed class RecoveryClock : TimeProvider
+    {
+        private long _timestamp;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => _timestamp;
+        public void Advance(TimeSpan duration) => _timestamp += duration.Ticks;
+    }
+
+    [Fact]
     public async Task DelayedUnavailableProbeCannotLaunchHostAfterShutdownBegins()
     {
         using var recovery = new HostConnectionRecovery(CancellationToken.None);

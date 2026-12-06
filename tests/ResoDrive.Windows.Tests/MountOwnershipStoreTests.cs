@@ -109,4 +109,56 @@ public sealed class MountOwnershipStoreTests
                 Directory.Delete(root, recursive: true);
         }
     }
+
+    [Fact]
+    public async Task TemporarilyLockedPrimaryDoesNotRevertToTheOlderOwnershipBackup()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "rdrive-ownership-tests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            var paths = new ApplicationPaths(root);
+            paths.EnsureCreated();
+            using var store = new MountOwnershipStore(paths);
+            var first = new OwnedMount(Guid.NewGuid(), 1, DateTime.UtcNow, "rclone.exe", "first:", "R:");
+            var second = first with { MountId = Guid.NewGuid(), ProcessId = 2, Source = "second:", Target = "S:" };
+            await store.UpsertAsync(first, CancellationToken.None);
+            await store.UpsertAsync(second, CancellationToken.None);
+
+            Task<IReadOnlyList<OwnedMount>> reading;
+            using (new FileStream(paths.OwnershipFile, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                reading = store.LoadAsync(CancellationToken.None);
+                Assert.False(reading.IsCompleted);
+            }
+
+            var loaded = await reading;
+            Assert.Contains(first, loaded);
+            Assert.Contains(second, loaded);
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public async Task TemporarilyLockedOwnershipFileCanBeReplacedWithoutDroppingOtherRecords()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "rdrive-ownership-tests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            var paths = new ApplicationPaths(root);
+            paths.EnsureCreated();
+            using var store = new MountOwnershipStore(paths);
+            var first = new OwnedMount(Guid.NewGuid(), 1, DateTime.UtcNow, "rclone.exe", "first:", "R:");
+            var second = first with { MountId = Guid.NewGuid(), ProcessId = 2, Source = "second:", Target = "S:" };
+            await store.UpsertAsync(first, CancellationToken.None);
+            await store.UpsertAsync(second, CancellationToken.None);
+
+            using var held = new FileStream(paths.OwnershipFile, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var removal = store.RemoveAsync(first.MountId, CancellationToken.None);
+            await Task.Delay(50);
+            held.Dispose();
+            await removal;
+            Assert.Equal(second, Assert.Single(await store.LoadAsync(CancellationToken.None)));
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
+    }
 }

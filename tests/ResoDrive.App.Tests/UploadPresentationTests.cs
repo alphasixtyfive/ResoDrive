@@ -291,6 +291,21 @@ public sealed class UploadPresentationTests
         Assert.Equal("More files pending", model.Transfers[^1].Detail);
     }
 
+    [Fact]
+    public void UnverifiedDetailsDoNotClaimMoreFilesArePending()
+    {
+        var mount = Mount();
+        var row = new MountRow(mount, new HostMountStatus(mount.Id, "Mounted", "Mounted", 0, 0, UploadStatusStale: true)
+        {
+            UploadDetailsTruncated = true,
+        });
+        var model = new TransfersViewModel();
+        model.Update([row], false);
+
+        Assert.Contains(model.Transfers, item => item.Detail == "Some upload details are unavailable");
+        Assert.DoesNotContain(model.Transfers, item => item.Detail == "More files pending");
+    }
+
     [Theory]
     [InlineData(null)]
     [InlineData(1L)]

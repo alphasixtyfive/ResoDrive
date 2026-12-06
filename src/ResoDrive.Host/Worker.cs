@@ -393,6 +393,10 @@ public sealed partial class Worker : BackgroundService
                 }
                 UpdateSessionProtection();
             }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+            {
+                LogMountHealthFailure(_logger, exception);
+            }
             finally { _reloadGate.Release(); }
         }
     }
@@ -579,13 +583,14 @@ public sealed partial class Worker : BackgroundService
         {
             return Result.Failure("host.not_ready", "The settings store is unavailable.");
         }
-        var loaded = await _store.LoadAsync(token).ConfigureAwait(false);
-        if (!loaded.Succeeded || loaded.Value is null)
+        var loaded = await _store.LoadForRuntimeAsync(token).ConfigureAwait(false);
+        if (!loaded.Succeeded || loaded.Value is not { } runtime)
         {
             return Result.Failure(loaded.Error?.Code ?? "settings.load_failed", loaded.Error?.Message ?? "Settings could not be loaded.");
         }
         var definitions = new List<MountDefinition>();
-        foreach (var item in loaded.Value.Mounts)
+        var settings = runtime.Settings;
+        foreach (var item in settings.Mounts)
         {
             var mapped = MountDefinitionMapper.ToDomain(item);
             if (!mapped.Succeeded || mapped.Value is null)
@@ -599,8 +604,13 @@ public sealed partial class Worker : BackgroundService
         var definitionsChanged = _settings is not null &&
             !string.Equals(
                 JsonSerializer.Serialize(_settings.Mounts),
-                JsonSerializer.Serialize(loaded.Value.Mounts),
+                JsonSerializer.Serialize(settings.Mounts),
                 StringComparison.Ordinal);
+        // A partial startup view may leave bad drives untouched. During reload,
+        // never interpret a quarantined entry as a request to disconnect a drive.
+        if (definitionsChanged && runtime.DriveIssues.Count != 0)
+            return Result.Failure("settings.drive_repair_required",
+                "Some drive entries in settings.json need repair. The host kept its current drive configuration.");
         if (_settings is null && await CheckForRemoteWipeAsync(token).ConfigureAwait(false))
             return Result.Failure("host.remote_wipe", "Nextcloud requested removal of local ResoDrive data.");
         if (_settings is null || definitionsChanged)
@@ -609,7 +619,7 @@ public sealed partial class Worker : BackgroundService
                 await CheckForRemoteWipeAsync(token).ConfigureAwait(false))
                 return Result.Failure("host.remote_wipe", "Nextcloud requested removal of local ResoDrive data.");
         }
-        var definitionWork = AnalyzeDefinitionWork(loaded.Value);
+        var definitionWork = AnalyzeDefinitionWork(settings);
         if (definitionsChanged && definitionWork.HasBlockingWork)
         {
             return Result.Failure(
@@ -624,7 +634,18 @@ public sealed partial class Worker : BackgroundService
         }
         if (_mounts is null)
         {
-            _mounts = new(rclone, config, _paths, new MountTargetInventory(), _clientUserAgent);
+            try
+            {
+                _mounts = new(rclone, config, _paths, new MountTargetInventory(), _clientUserAgent);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                LogDriveRecoveryInitializationFailure(_logger, exception);
+                // An unreadable journal is not evidence that the cache is empty.
+                // Keep serving status and accept reload after the files are repaired.
+                return Result.Failure("mount.recovery_unavailable",
+                    "ResoDrive could not read its drive recovery state. Preserve the cache and check the recovery records before retrying.", true);
+            }
             _mounts.UploadStatusInvalidated += OnUploadStatusInvalidated;
         }
         var mountCoordinator = _mounts;
@@ -677,7 +698,12 @@ public sealed partial class Worker : BackgroundService
         // Status is served concurrently with initialization. Publish the first settings
         // only after automatic starts have been marked pending, so the UI cannot briefly
         // present their reconciled Stopped snapshots as manual Mount actions.
-        Volatile.Write(ref _settings, loaded.Value);
+        if (isFirstLoad || _settings?.Revision != settings.Revision)
+        {
+            foreach (var issue in runtime.DriveIssues)
+                LogDriveEntrySkipped(_logger, issue.EntryNumber, RecoveryToolsService.Sanitize(issue.Message));
+        }
+        Volatile.Write(ref _settings, settings);
         Volatile.Write(ref _initializationFailure, null);
         UpdateSessionProtection();
         return Result.Success();
@@ -794,21 +820,24 @@ public sealed partial class Worker : BackgroundService
     private async Task SaveScheduleStateAsync(CancellationToken token)
     {
         await _scheduleStateGate.WaitAsync(token).ConfigureAwait(false);
+        var temporary = StatePath + $".{Guid.NewGuid():N}.tmp";
         try
         {
             _paths.EnsureCreated();
-            var temporary = StatePath + ".tmp";
             await using (var stream = new FileStream(
                 temporary,
-                FileMode.Create,
+                FileMode.CreateNew,
                 FileAccess.Write,
                 FileShare.None,
                 4096,
-                FileOptions.Asynchronous))
+                FileOptions.Asynchronous | FileOptions.WriteThrough))
             {
                 var persistedAnchors = _scheduleAnchors.ToDictionary(pair => pair.Key.Value, pair => pair.Value);
                 await JsonSerializer.SerializeAsync(stream, persistedAnchors, cancellationToken: token).ConfigureAwait(false);
+                await stream.FlushAsync(token).ConfigureAwait(false);
+                stream.Flush(flushToDisk: true);
             }
+            token.ThrowIfCancellationRequested();
             File.Move(temporary, StatePath, true);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -817,7 +846,15 @@ public sealed partial class Worker : BackgroundService
         }
         finally
         {
-            _scheduleStateGate.Release();
+            try
+            {
+                if (File.Exists(temporary)) File.Delete(temporary);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                LogStateFailure(_logger, exception);
+            }
+            finally { _scheduleStateGate.Release(); }
         }
     }
 
@@ -874,6 +911,10 @@ public sealed partial class Worker : BackgroundService
 
     [LoggerMessage(1015, LogLevel.Warning, "Drive health check failed")]
     private static partial void LogMountHealthFailure(ILogger logger, Exception exception);
+    [LoggerMessage(1016, LogLevel.Error, "Drive recovery could not be initialized.")]
+    private static partial void LogDriveRecoveryInitializationFailure(ILogger logger, Exception exception);
+    [LoggerMessage(1017, LogLevel.Warning, "Drive entry {EntryNumber} in settings.json was skipped. {Reason}")]
+    private static partial void LogDriveEntrySkipped(ILogger logger, int entryNumber, string reason);
     [LoggerMessage(1002, LogLevel.Warning, "A host client request failed.")]
     private static partial void LogClientFailure(ILogger logger, Exception exception);
     [LoggerMessage(1003, LogLevel.Warning, "Operation {Operation} failed: {Code} {Message}")]

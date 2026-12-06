@@ -27,7 +27,8 @@ public sealed class CacheMetadataRecoveryService(ApplicationPaths paths, Account
             if (process is null) return new(false, null, identityIssue!);
             var (control, controlIssue) = await new MountControlStore(paths).ReadAsync(owned, token).ConfigureAwait(false);
             if (control is null) return new(false, null, controlIssue!);
-            var observation = await VfsStatusReader.ObserveAsync(control.Address, control.User, control.Password, paths.Cache, token).ConfigureAwait(false);
+            var observation = await VfsStatusReader.ObserveAsync(control.Address, control.User, control.Password,
+                paths.Cache, owned.ProcessId, token).ConfigureAwait(false);
             if (observation.MetadataError is not { } issue)
                 return new(false, null, observation.Status is null
                     ? "Upload status is unavailable. Check the connection and retry; the cache was left unchanged."
@@ -60,7 +61,7 @@ public sealed class CacheMetadataRecoveryService(ApplicationPaths paths, Account
     private static async Task DownloadAsync(PersistedMountControl control, string source, string relative,
         string destination, CancellationToken token)
     {
-        using var handler = new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false };
+        using var handler = RcloneLoopbackTransport.CreateHandler(control.ProcessId);
         using var client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
         using var request = new HttpRequestMessage(HttpMethod.Post, new Uri($"http://{control.Address}/operations/copyfile"));
         request.Headers.Authorization = new AuthenticationHeaderValue("Basic",

@@ -28,6 +28,13 @@ public sealed class RcloneRemoteConfigurationIntegrationTests
                 pass = YWFhYWFhYWFhYWFhYWFhYXMaGgIlEQ
                 pacer_min_sleep = 100ms
 
+                [managed]
+                type = webdav
+                url = https://example.test/nextcloud/remote.php/dav/files/user/
+                vendor = nextcloud
+                user = test-user
+                pass = YWFhYWFhYWFhYWFhYWFhYXMaGgIlEQ
+
                 [other]
                 type = sftp
                 host = example.test
@@ -61,13 +68,23 @@ public sealed class RcloneRemoteConfigurationIntegrationTests
             }
             var originalHash = SHA256.HashData(await File.ReadAllBytesAsync(config));
             var access = new RcloneRemoteConfigurationAccess();
-            var before = await access.ReadAsync(executable, config, passwordCommand, ["cloud", "other", "missing"], default);
-            Assert.Equal(2, before.Count);
+            // Mount preflight pins the encrypted file against replacement while
+            // the isolated rclone process reads its selected remotes.
+            using var configurationLease = new FileStream(config, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var before = await access.ReadAsync(executable, config, passwordCommand, ["cloud", "managed", "other", "missing"], default);
+            Assert.Equal(3, before.Count);
             Assert.Equal("potato", RcloneObscuredSecret.Reveal(before["cloud"]["pass"]));
             Assert.Equal("nextcloud", before["cloud"]["vendor"]);
             Assert.Equal("unchanged-user", before["other"]["user"]);
             Assert.Equal("2222", before["other"]["port"]);
             Assert.Equal("potato", RcloneObscuredSecret.Reveal(before["other"]["pass"]));
+            var originalIdentity = MountCacheConfiguration.FromProtectedRemote(before["managed"], false);
+            var rotated = before["managed"].ToDictionary();
+            rotated["pass"] = before["other"]["pass"];
+            var rotatedIdentity = MountCacheConfiguration.FromProtectedRemote(rotated, false);
+            Assert.NotNull(originalIdentity.CredentialScope);
+            Assert.NotEqual(originalIdentity.Exact, rotatedIdentity.Exact);
+            Assert.Equal(originalIdentity.CredentialScope, rotatedIdentity.CredentialScope);
             Assert.Equal(originalHash, SHA256.HashData(await File.ReadAllBytesAsync(config)));
             Assert.StartsWith("# Encrypted rclone configuration File", await File.ReadAllTextAsync(config), StringComparison.Ordinal);
         }

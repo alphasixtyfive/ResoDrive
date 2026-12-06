@@ -7,13 +7,17 @@ using ResoDrive.Core.Validation;
 namespace ResoDrive.Windows;
 
 internal sealed record MountRecoveryEntry(Guid MountId, string Source, string[] Arguments, string DisplayName, string? MetadataPath,
-    string? ConfigFingerprint = null, bool ArgumentsKnown = true);
+    string? ConfigFingerprint = null, bool ArgumentsKnown = true, string? CredentialScope = null);
 
 /// <summary>A launch intent remains until a verified clean disconnect. A crash
 /// before the next health poll therefore cannot erase recovery information.</summary>
 internal sealed class MountRecoveryStore : IDisposable
 {
     private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+    private static readonly HashSet<string> ReplayTuningOptions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "--bwlimit", "--timeout", "--contimeout", "--retries", "--low-level-retries", "--retries-sleep"
+    };
     private readonly string _path;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Dictionary<Guid, MountRecoveryEntry> _entries;
@@ -31,18 +35,24 @@ internal sealed class MountRecoveryStore : IDisposable
     {
         lock (_entries) return _entries.GetValueOrDefault(id.Value);
     }
-    public async Task RecordAsync(MountDefinition definition, string? metadataPath, CancellationToken token, string? configFingerprint = null)
+    public async Task RecordAsync(MountDefinition definition, string? metadataPath, CancellationToken token,
+        string? configFingerprint = null, string? credentialScope = null)
     {
         var previousEntry = Find(definition.Id);
-        configFingerprint ??= previousEntry?.ConfigFingerprint;
         if (previousEntry is not null && Matches(previousEntry, definition))
         {
+            if (configFingerprint is null)
+            {
+                configFingerprint = previousEntry.ConfigFingerprint;
+                credentialScope = previousEntry.CredentialScope;
+            }
             metadataPath ??= previousEntry.MetadataPath;
             if (previousEntry.MetadataPath == metadataPath && previousEntry.DisplayName == definition.DisplayName &&
-                previousEntry.ConfigFingerprint == configFingerprint)
+                previousEntry.ConfigFingerprint == configFingerprint && previousEntry.CredentialScope == credentialScope)
                 return;
         }
-        var entry = new MountRecoveryEntry(definition.Id.Value, Source(definition), definition.Arguments.ToArray(), definition.DisplayName, metadataPath, configFingerprint);
+        var entry = new MountRecoveryEntry(definition.Id.Value, Source(definition), definition.Arguments.ToArray(),
+            definition.DisplayName, metadataPath, configFingerprint, CredentialScope: credentialScope);
         await UpdateAsync(entry, definition.Id.Value, token).ConfigureAwait(false);
     }
     public Task RemoveAsync(MountId id, CancellationToken token) => UpdateAsync(null, id.Value, token);
@@ -51,6 +61,42 @@ internal sealed class MountRecoveryStore : IDisposable
             UpdateAsync(new(owned.MountId, owned.Source, [], "Recovered drive", null, ArgumentsKnown: false), owned.MountId, token);
     public static bool Matches(MountRecoveryEntry entry, MountDefinition definition) =>
         entry.Source == Source(definition) && (!entry.ArgumentsKnown || entry.Arguments.SequenceEqual(definition.Arguments, StringComparer.Ordinal));
+
+    internal static bool MatchesRecordedConfiguration(MountRecoveryEntry entry, MountDefinition definition, MountCacheConfiguration current) =>
+        entry.ArgumentsKnown && entry.ConfigFingerprint is not null &&
+        Matches(entry, definition) && entry.ConfigFingerprint == current.Exact &&
+        (entry.CredentialScope is null || entry.CredentialScope == current.CredentialScope);
+
+    // Keep Matches strict for an already-running process. This predicate only
+    // selects an offline recovery candidate, whose current remote still needs proof.
+    internal static bool MayReplay(MountRecoveryEntry entry, MountDefinition definition) =>
+        Matches(entry, definition) || (entry.ArgumentsKnown && entry.MetadataPath is not null &&
+            entry.CredentialScope is not null && entry.Source == Source(definition) &&
+            RcloneArgumentPolicy.ValidateMount(entry.Arguments).IsValid &&
+            WithoutReplayTuning(entry.Arguments).SequenceEqual(WithoutReplayTuning(definition.Arguments), StringComparer.Ordinal));
+
+    internal static bool CanReplayWithChanges(MountRecoveryEntry entry, MountDefinition definition, MountCacheConfiguration current) =>
+        entry.ArgumentsKnown && entry.MetadataPath is not null && entry.ConfigFingerprint is not null &&
+        current.CredentialScope is not null && entry.CredentialScope == current.CredentialScope &&
+        MayReplay(entry, definition);
+
+    private static IEnumerable<string> WithoutReplayTuning(IReadOnlyList<string> arguments)
+    {
+        for (var i = 0; i < arguments.Count; i++)
+        {
+            var argument = arguments[i];
+            var separator = argument.IndexOf('=');
+            var name = separator < 0 ? argument : argument[..separator];
+            if (!ReplayTuningOptions.Contains(name))
+            {
+                yield return argument;
+                continue;
+            }
+            if (separator < 0 && i + 1 < arguments.Count && !arguments[i + 1].StartsWith("--", StringComparison.Ordinal))
+                i++;
+        }
+    }
+
     private static string Source(MountDefinition definition) => RemotePathUtility.FormatSource(definition.RemoteName, definition.RemotePath);
     private async Task UpdateAsync(MountRecoveryEntry? entry, Guid id, CancellationToken token)
     {
@@ -69,8 +115,11 @@ internal sealed class MountRecoveryStore : IDisposable
                 stream.Flush(true);
             }
             // A corrupt primary must never replace the backup that recovered us.
-            if (File.Exists(_path)) File.Replace(temporary, _path, _recoveredFromBackup ? null : _path + ".bak", true);
-            else File.Move(temporary, _path);
+            await RcloneFileAccess.CommitJournalAsync(() =>
+            {
+                if (File.Exists(_path)) File.Replace(temporary, _path, _recoveredFromBackup ? null : _path + ".bak", true);
+                else File.Move(temporary, _path);
+            }, token).ConfigureAwait(false);
             _recoveredFromBackup = false;
             lock (_entries)
             {
@@ -101,7 +150,8 @@ internal sealed class MountRecoveryStore : IDisposable
                 recoveredFromBackup = candidate != path;
                 return entries;
             }
-            catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException) { }
+            catch (Exception exception) when (!RcloneFileAccess.IsLocked(exception) &&
+                exception is JsonException or IOException or UnauthorizedAccessException) { }
         }
         if (File.Exists(path) || File.Exists(path + ".bak"))
             throw new IOException("Upload recovery records are unreadable. Preserve the cache and repair the recovery records before continuing.");

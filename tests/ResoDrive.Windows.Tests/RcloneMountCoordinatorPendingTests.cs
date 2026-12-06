@@ -64,10 +64,11 @@ public sealed class RcloneMountCoordinatorPendingTests
         {
             Directory.CreateDirectory(metadata);
             await File.WriteAllTextAsync(Path.Combine(metadata, "pending.txt"), """{"Dirty":true,"Size":10}""");
-            using (var store = new MountRecoveryStore(paths))
-                await store.RecordAsync(recovering, metadata, CancellationToken.None);
             await File.WriteAllTextAsync(paths.RcloneExecutable, "Preflight fixture; never launched.");
             await File.WriteAllTextAsync(paths.ConfigFile, "");
+            var fingerprint = "file:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData([]));
+            using (var store = new MountRecoveryStore(paths))
+                await store.RecordAsync(recovering, metadata, CancellationToken.None, fingerprint);
             await using var coordinator = new RcloneMountCoordinator(paths.RcloneExecutable, paths.ConfigFile,
                 paths, new OccupiedInventory());
             var pending = new Dictionary<MountId, Func<CancellationToken, Task<OperationResult>>>();

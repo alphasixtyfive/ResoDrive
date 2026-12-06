@@ -9,8 +9,8 @@ namespace ResoDrive.Windows.Tests;
 public sealed class PreviousProcessControlTests
 {
     [Theory]
-    [InlineData(503, """{"pid":123}""", 2, null)]
-    [InlineData(503, """{"pid":456}""", 2, "different process ID")]
+    [InlineData(503, "self", 2, null)]
+    [InlineData(503, "different", 2, "different process ID")]
     [InlineData(401, "server detail with credentials", 1, "HTTP 401")]
     [InlineData(200, "invalid JSON with credentials", 1, "invalid JSON")]
     public async Task ProcessIdProbeRetriesTemporaryHttpFailureOnly(int firstStatus, string body, int attempts, string? expected)
@@ -18,7 +18,13 @@ public sealed class PreviousProcessControlTests
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var control = new PersistedMountControl(123, DateTime.UtcNow, listener.LocalEndpoint.ToString()!, "fixture", "test-secret");
+        var control = new PersistedMountControl(Environment.ProcessId, DateTime.UtcNow, listener.LocalEndpoint.ToString()!, "fixture", "test-secret");
+        body = body switch
+        {
+            "self" => string.Create(CultureInfo.InvariantCulture, $$"""{"pid":{{Environment.ProcessId}}}"""),
+            "different" => string.Create(CultureInfo.InvariantCulture, $$"""{"pid":{{Environment.ProcessId + 1}}}"""),
+            _ => body,
+        };
         var server = RespondAsync(listener, "/core/pid", firstStatus, body, incompleteResponse: false, cancellation.Token);
         var issue = await VfsStatusReader.VerifyControlProcessAsync(control, cancellation.Token);
         await cancellation.CancelAsync();
@@ -38,7 +44,7 @@ public sealed class PreviousProcessControlTests
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var control = new PersistedMountControl(123, DateTime.UtcNow, listener.LocalEndpoint.ToString()!, "fixture", "test-secret");
+        var control = new PersistedMountControl(Environment.ProcessId, DateTime.UtcNow, listener.LocalEndpoint.ToString()!, "fixture", "test-secret");
         var server = RespondAsync(listener, "/core/quit", 200, "{}", incompleteResponse: true, cancellation.Token);
         var (issue, mayHaveReachedProcess) = await VfsStatusReader.RequestRecoveryQuitAsync(control, cancellation.Token);
         await cancellation.CancelAsync();
@@ -46,6 +52,23 @@ public sealed class PreviousProcessControlTests
         Assert.Equal(1, await server);
         Assert.NotNull(issue);
         Assert.True(mayHaveReachedProcess);
+    }
+
+    [Fact]
+    public async Task CredentialsAreNotSentToAConnectionOwnedByAnotherProcess()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var control = new PersistedMountControl(Environment.ProcessId + 1, DateTime.UtcNow,
+            listener.LocalEndpoint.ToString()!, "fixture", "test-secret");
+        var checking = VfsStatusReader.RequestRecoveryQuitAsync(control, timeout.Token);
+        using var connection = await listener.AcceptTcpClientAsync(timeout.Token);
+
+        Assert.Equal(0, await connection.GetStream().ReadAsync(new byte[256], timeout.Token));
+        var response = await checking;
+        Assert.Contains("different process ID", response.Issue, StringComparison.Ordinal);
+        Assert.False(response.MayHaveReachedProcess);
     }
 
     private static async Task<int> RespondAsync(TcpListener listener, string path, int firstStatus, string body,

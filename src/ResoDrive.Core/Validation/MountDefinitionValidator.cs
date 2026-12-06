@@ -66,11 +66,11 @@ public sealed class MountDefinitionValidator : IValidator<MountDefinition>
         ArgumentNullException.ThrowIfNull(definitions);
         var mounts = definitions.ToArray();
         var issues = new List<ValidationIssue>();
-        var ids = new HashSet<Guid>();
+        var ids = new Dictionary<Guid, int>();
         var names = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var drives = new Dictionary<char, int>();
         var directories = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        var syncIds = new HashSet<Guid>();
+        var syncIds = new Dictionary<Guid, string>();
 
         for (var index = 0; index < mounts.Length; index++)
         {
@@ -82,18 +82,20 @@ public sealed class MountDefinitionValidator : IValidator<MountDefinition>
             }
 
             AddNestedIssues(Validate(mount), $"mounts[{index}]", issues);
-            if (!ids.Add(mount.Id.Value))
+            if (ids.TryGetValue(mount.Id.Value, out var firstIdIndex))
             {
-                issues.Add(new("catalog.duplicateMountId", "Mount IDs must be unique.", $"mounts[{index}].id"));
+                issues.Add(new ValidationIssue("catalog.duplicateMountId", "Mount IDs must be unique.", $"mounts[{index}].id")
+                    { RelatedField = $"mounts[{firstIdIndex}].id" });
             }
+            else ids.Add(mount.Id.Value, index);
             if (!string.IsNullOrWhiteSpace(mount.DisplayName))
             {
                 if (names.TryGetValue(mount.DisplayName, out var firstNameIndex))
                 {
-                    issues.Add(new(
+                    issues.Add(new ValidationIssue(
                         "catalog.duplicateMountName",
                         $"The drive name is already used by mount {firstNameIndex + 1}.",
-                        $"mounts[{index}].displayName"));
+                        $"mounts[{index}].displayName") { RelatedField = $"mounts[{firstNameIndex}].displayName" });
                 }
                 else
                 {
@@ -106,10 +108,10 @@ public sealed class MountDefinitionValidator : IValidator<MountDefinition>
                 case MountTarget.Drive drive:
                     if (drives.TryGetValue(drive.Letter, out var firstDriveIndex))
                     {
-                        issues.Add(new(
+                        issues.Add(new ValidationIssue(
                             "catalog.duplicateDrive",
                             $"Drive {drive.Letter}: is already assigned to mount {firstDriveIndex + 1}.",
-                            $"mounts[{index}].target"));
+                            $"mounts[{index}].target") { RelatedField = $"mounts[{firstDriveIndex}].target" });
                     }
                     else
                     {
@@ -119,10 +121,10 @@ public sealed class MountDefinitionValidator : IValidator<MountDefinition>
                 case MountTarget.Directory directory when TryCanonicalize(directory.Path, out var canonical):
                     if (directories.TryGetValue(canonical, out var firstDirectoryIndex))
                     {
-                        issues.Add(new(
+                        issues.Add(new ValidationIssue(
                             "catalog.duplicateDirectory",
                             $"The mount directory is already assigned to mount {firstDirectoryIndex + 1}.",
-                            $"mounts[{index}].target"));
+                            $"mounts[{index}].target") { RelatedField = $"mounts[{firstDirectoryIndex}].target" });
                     }
                     else
                     {
@@ -154,12 +156,15 @@ public sealed class MountDefinitionValidator : IValidator<MountDefinition>
                         jobNames.Add(job.DisplayName, syncIndex);
                     }
                 }
-                if (job is not null && !syncIds.Add(job.Id.Value))
+                if (job is not null)
                 {
-                    issues.Add(new(
-                        "catalog.duplicateSyncJobId",
-                        "Sync job IDs must be unique across the manager catalog.",
-                        $"mounts[{index}].syncJobs[{syncIndex}].id"));
+                    var field = $"mounts[{index}].syncJobs[{syncIndex}].id";
+                    if (syncIds.TryGetValue(job.Id.Value, out var firstSyncField))
+                    {
+                        issues.Add(new ValidationIssue("catalog.duplicateSyncJobId",
+                            "Sync job IDs must be unique across the manager catalog.", field) { RelatedField = firstSyncField });
+                    }
+                    else syncIds.Add(job.Id.Value, field);
                 }
             }
         }

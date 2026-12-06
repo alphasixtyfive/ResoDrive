@@ -21,8 +21,8 @@ public sealed partial class RcloneMountCoordinator
 
         try
         {
-            var currentFingerprint = await ConfigFingerprintAsync(definition, inspection).ConfigureAwait(false);
-            if (currentFingerprint != expectedFingerprint) return false;
+            var currentConfiguration = await ReadMountConfigurationAsync(definition, inspection).ConfigureAwait(false);
+            if (currentConfiguration.Exact != expectedFingerprint) return false;
             var owned = await _ownership.LoadAsync(inspection).ConfigureAwait(false);
             var live = owned.Where(item => !MountOwnershipStore.IsDefinitelyGone(item)).ToArray();
             // The launcher cannot start a new process while we inspect. A process

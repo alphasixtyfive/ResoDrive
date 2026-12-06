@@ -24,7 +24,7 @@ public sealed class RcloneSyncCoordinator : IDisposable
         string configPath,
         ApplicationPaths paths,
         Func<IReadOnlyList<MountDefinition>> definitionProvider)
-        : this(rclonePath, configPath, paths, definitionProvider, new RcloneProcessRunner(), ClientUserAgent.Value)
+        : this(rclonePath, configPath, paths, definitionProvider, new RcloneProcessRunner(ownJob: true), ClientUserAgent.Value)
     {
     }
 
@@ -34,7 +34,7 @@ public sealed class RcloneSyncCoordinator : IDisposable
         ApplicationPaths paths,
         Func<IReadOnlyList<MountDefinition>> definitionProvider,
         string clientUserAgent)
-        : this(rclonePath, configPath, paths, definitionProvider, new RcloneProcessRunner(), clientUserAgent)
+        : this(rclonePath, configPath, paths, definitionProvider, new RcloneProcessRunner(ownJob: true), clientUserAgent)
     {
     }
 

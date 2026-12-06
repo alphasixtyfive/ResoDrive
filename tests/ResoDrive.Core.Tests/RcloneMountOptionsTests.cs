@@ -38,12 +38,23 @@ public sealed class RcloneMountOptionsTests
     public void NewMountGetsExplicitFullAndProfileCacheOptionsStayOutOfAdditionalOptions()
     {
         var manual = new RcloneMountOptions([], newMount: true);
-        Assert.Equal(["--vfs-cache-mode=full"], manual.Compose("full", "off", "1h", false, []));
+        Assert.Equal("10G", manual.CacheSize);
+        Assert.Equal(["--vfs-cache-mode=full", "--vfs-cache-max-size=10G", "--vfs-cache-min-free-space=5G"],
+            manual.Compose(manual.CacheMode, manual.CacheSize, manual.CacheAge, false, manual.AdditionalArguments));
         var profile = new RcloneMountOptions(["--vfs-cache-max-size", "2G", "--vfs-cache-max-age=72h",
             "--poll-interval=0", "--links"], newMount: true);
         Assert.Equal("2G", profile.CacheSize);
         Assert.Equal("72h", profile.CacheAge);
-        Assert.Equal(["--poll-interval=0", "--links"], profile.AdditionalArguments);
+        Assert.Equal(["--poll-interval=0", "--links", "--vfs-cache-min-free-space=5G"], profile.AdditionalArguments);
+    }
+
+    [Fact]
+    public void NewCacheTargetsRespectExplicitLimitsAndCacheOff()
+    {
+        string[] configured = ["--vfs-cache-mode=writes", "--vfs-cache-max-size=off", "--vfs-cache-min-free-space", "1G"];
+        Assert.Equal(configured, RcloneMountOptions.ForNewMount(configured));
+        Assert.Equal(["--vfs-cache-mode", "off"], RcloneMountOptions.ForNewMount(["--vfs-cache-mode", "off"]));
+        Assert.Equal(RcloneMountOptions.ForNewMount([]), RcloneMountOptions.ForNewMount(RcloneMountOptions.ForNewMount([])));
     }
 
     [Fact]

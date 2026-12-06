@@ -10,7 +10,7 @@ internal interface IRcloneProcessRunner
         Action<string>? standardErrorLineReceived = null);
 }
 
-internal sealed class RcloneProcessRunner : IRcloneProcessRunner
+internal sealed class RcloneProcessRunner(bool ownJob = false) : IRcloneProcessRunner
 {
     public Task<ProcessRunResult> RunAsync(
         string executablePath,
@@ -18,7 +18,8 @@ internal sealed class RcloneProcessRunner : IRcloneProcessRunner
         TimeSpan timeout,
         CancellationToken cancellationToken,
         Action<string>? standardErrorLineReceived = null) =>
-        ProcessRunner.RunAsync(
+        ownJob ? ProcessRunner.RunInJobAsync(executablePath, arguments, timeout, standardErrorLineReceived, cancellationToken)
+        : ProcessRunner.RunAsync(
             executablePath,
             arguments,
             timeout,

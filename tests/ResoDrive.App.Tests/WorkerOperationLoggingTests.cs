@@ -27,6 +27,8 @@ public sealed class WorkerOperationLoggingTests
         using var worker = new Worker(paths, logger, new TestLifetime(), new RemoteWipeClient());
         try
         {
+            var oldTemporary = Path.Combine(paths.Root, "scheduler-state.json.tmp");
+            await File.WriteAllTextAsync(oldTemporary, "stale write from a prior process");
             typeof(Worker).GetField("_syncs", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(worker, syncs);
             var queue = typeof(Worker).GetMethod("QueueSync", BindingFlags.Instance | BindingFlags.NonPublic)!;
             Assert.True((bool)queue.Invoke(worker, [mount.Id, job.Id, CancellationToken.None])!);
@@ -37,6 +39,11 @@ public sealed class WorkerOperationLoggingTests
 
             Assert.Equal(SyncLifecycle.Failed, Assert.Single(syncs.GetSnapshots()).Lifecycle);
             Assert.Equal(1, logger.OperationFailures);
+            Assert.Equal("stale write from a prior process", await File.ReadAllTextAsync(oldTemporary));
+            using var scheduler = System.Text.Json.JsonDocument.Parse(
+                await File.ReadAllTextAsync(Path.Combine(paths.Root, "scheduler-state.json")));
+            Assert.True(scheduler.RootElement.TryGetProperty(job.Id.Value.ToString(), out _));
+            Assert.Empty(Directory.EnumerateFiles(paths.Root, "scheduler-state.json.*.tmp"));
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
     }

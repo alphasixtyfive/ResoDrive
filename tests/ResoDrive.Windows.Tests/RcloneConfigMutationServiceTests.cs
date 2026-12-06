@@ -72,7 +72,7 @@ public sealed class RcloneConfigMutationServiceTests : IDisposable
         Assert.False(RcloneRcSessionFactory.TryParseLoopbackEndpoint(line, out _));
 
     [Fact]
-    public void ProcessArguments_ContainNoConfigPassword()
+    public void ProcessArgumentsContainNoPasswordsAndProvideControlAuthentication()
     {
         const string passwordCommand = "\"resodrive.exe\" password";
         var startInfo = RcloneRcSessionFactory.CreateStartInfo(
@@ -80,6 +80,9 @@ public sealed class RcloneConfigMutationServiceTests : IDisposable
 
         Assert.Contains("--password-command", startInfo.ArgumentList);
         Assert.Contains(passwordCommand, startInfo.ArgumentList);
+        Assert.DoesNotContain("--rc-pass", startInfo.ArgumentList);
+        Assert.DoesNotContain("ephemeral-auth", startInfo.ArgumentList);
+        Assert.Equal("ephemeral-auth", startInfo.Environment["RCLONE_RC_PASS"]);
         Assert.False(startInfo.Environment.ContainsKey("RCLONE_CONFIG_PASS"));
         Assert.DoesNotContain(startInfo.Environment.Keys,
             key => key.StartsWith("RCLONE_CONFIG_", StringComparison.OrdinalIgnoreCase));

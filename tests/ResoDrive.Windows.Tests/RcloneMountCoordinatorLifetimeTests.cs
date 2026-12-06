@@ -92,7 +92,7 @@ public sealed class RcloneMountCoordinatorLifetimeTests
         var first = fixture.Definition;
         var second = first with { Id = MountId.New(), DisplayName = "Second disposable drive", RemoteName = "second", Target = new MountTarget.Drive('S') };
         Assert.True((await fixture.Coordinator.ReconcileAsync([first, second])).Succeeded);
-        var watcher = Field<FileSystemWatcher>(fixture.Coordinator, "_cacheWatcher");
+        var watcher = Field<FileSystemWatcher>(Field<MountCacheWatcher>(fixture.Coordinator, "_cacheWatcher"), "_metadataWatcher");
         watcher.EnableRaisingEvents = false;
         var firstMeta = Path.Combine(fixture.Paths.Cache, "vfsMeta", "first");
         var secondMeta = Path.Combine(fixture.Paths.Cache, "vfsMeta", "second");
@@ -125,6 +125,121 @@ public sealed class RcloneMountCoordinatorLifetimeTests
         Assert.False(snapshots[second.Id].UploadStatusStale);
         Assert.False(snapshots[second.Id].UploadStatusChecking);
         Assert.False((await fixture.Coordinator.CheckPendingUploadsForMountAsync(first.Id)).Succeeded);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task RestartBudgetResetsOnlyAfterContinuouslyReadyObservations(bool loseReadiness, bool suspendHealthChecks)
+    {
+        var clock = new HealthClock();
+        await using var fixture = new Fixture(clock);
+        var drive = fixture.Definition with { Restart = fixture.Definition.Restart with { MaximumAttempts = 2 } };
+        Assert.True((await fixture.Coordinator.ReconcileAsync([drive])).Succeeded);
+        using var process = Process.Start(new ProcessStartInfo("cmd.exe", "/c ping -n 30 127.0.0.1 > nul")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        })!;
+        var session = fixture.AddSession(process, drive);
+        var ready = true;
+        var exited = false;
+        fixture.Inventory.CheckMounted = _ => Task.FromResult(ready);
+        var attempts = Field<ConcurrentDictionary<MountId, int>>(fixture.Coordinator, "_restartAttempts");
+        attempts[drive.Id] = 2;
+        try
+        {
+            await fixture.Coordinator.RefreshHealthAsync();
+            clock.Advance(TimeSpan.FromSeconds(1));
+            ready = !loseReadiness;
+            await fixture.Coordinator.RefreshHealthAsync();
+            Assert.Equal(2, attempts[drive.Id]);
+
+            clock.Advance(TimeSpan.FromSeconds(suspendHealthChecks ? 20 : 1));
+            ready = true;
+            await fixture.Coordinator.RefreshHealthAsync();
+            if (loseReadiness || suspendHealthChecks)
+            {
+                Assert.Equal(2, attempts[drive.Id]);
+                clock.Advance(TimeSpan.FromSeconds(2));
+                await fixture.Coordinator.RefreshHealthAsync();
+            }
+
+            Assert.False(attempts.ContainsKey(drive.Id));
+            process.Kill();
+            await process.WaitForExitAsync();
+            exited = true;
+            await fixture.ObserveAsync(session).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, attempts[drive.Id]);
+        }
+        finally
+        {
+            if (!exited)
+            {
+                if (!process.HasExited) process.Kill();
+                await process.WaitForExitAsync();
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("clean", true)]
+    [InlineData("dirty", false)]
+    [InlineData("unknown", false)]
+    public async Task AStuckOrdinaryDriveOffersConfirmedRecoveryOnlyAfterSustainedFailureAndVerifiedCache(
+        string dataState, bool expectRecovery)
+    {
+        var clock = new HealthClock();
+        await using var fixture = new Fixture(clock);
+        var drive = fixture.Definition;
+        Assert.True((await fixture.Coordinator.ReconcileAsync([drive])).Succeeded);
+        await fixture.SeedPendingCacheAsync(drive);
+        using var process = await ExitedProcessAsync();
+        var session = fixture.AddSession(process, drive, withControl: true);
+        var metadataPath = Field<MountRecoveryStore>(fixture.Coordinator, "_recovery").Find(drive.Id)!.MetadataPath;
+        var transfer = dataState == "unknown" ? null : new VfsTransferStatus(0, 0, 0, 0, false)
+        {
+            MetadataPath = metadataPath,
+            Dirty = dataState == "dirty" ? 1 : 0,
+        };
+        var publish = typeof(RcloneMountCoordinator)
+            .GetMethod("PublishTransfers", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var snapshot = new MountSnapshot { MountId = drive.Id, Lifecycle = MountLifecycle.Degraded };
+        for (var observation = 0; observation <= 12; observation++)
+        {
+            publish.Invoke(fixture.Coordinator, [session, snapshot,
+                new MountUploadObservation(transfer, null) { Generation = Field<long>(session, "CacheGeneration") }, false]);
+            Assert.Equal(expectRecovery && observation == 12, Assert.Single(fixture.Coordinator.GetSnapshots()).CacheRecoverySuggested);
+            clock.Advance(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [Fact]
+    public async Task ConfirmedRecoveryOfAnUnreadyOrdinaryDriveStillRequiresSavedProcessIdentity()
+    {
+        await using var fixture = new Fixture();
+        var drive = fixture.Definition;
+        Assert.True((await fixture.Coordinator.ReconcileAsync([drive])).Succeeded);
+        using var process = Process.Start(new ProcessStartInfo("cmd.exe", "/c ping -n 30 127.0.0.1 > nul")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        })!;
+        fixture.AddSession(process, drive);
+        fixture.Inventory.CheckMounted = _ => Task.FromResult(false);
+        try
+        {
+            var recovery = await fixture.Coordinator.RecoverCacheAndMountAsync(drive.Id);
+            Assert.Equal("cache.recovery_process_unavailable", recovery.Error?.Code);
+            Assert.Contains("ownership record", recovery.Error!.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.False(process.HasExited);
+        }
+        finally
+        {
+            if (!process.HasExited) process.Kill();
+            await process.WaitForExitAsync();
+        }
     }
 
     [Theory]
@@ -267,12 +382,12 @@ public sealed class RcloneMountCoordinatorLifetimeTests
         await using var fixture = new Fixture();
         var definition = fixture.Definition;
         await fixture.Coordinator.ReconcileAsync([definition]);
+        await File.WriteAllTextAsync(fixture.Paths.ConfigFile, "[fixture]\ntype = local\n");
         await fixture.SeedPendingCacheAsync(definition);
         Assert.True((await fixture.Coordinator.StopAsync(definition.Id, allowPendingUploads: true)).Succeeded);
         var before = Assert.Single(fixture.Coordinator.GetSnapshots());
         Directory.CreateDirectory(Path.GetDirectoryName(fixture.Paths.RcloneExecutable)!);
         await File.WriteAllTextAsync(fixture.Paths.RcloneExecutable, "Disposable preflight fixture; never executed");
-        await File.WriteAllTextAsync(fixture.Paths.ConfigFile, "[fixture]\ntype = local\n");
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         fixture.Inventory.BeforeStartCheck = token =>
         {
@@ -435,8 +550,8 @@ public sealed class RcloneMountCoordinatorLifetimeTests
         else await disposal.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
-    private static T Field<T>(RcloneMountCoordinator coordinator, string name) =>
-        (T)typeof(RcloneMountCoordinator).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(coordinator)!;
+    private static T Field<T>(object instance, string name) =>
+        (T)instance.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.GetValue(instance)!;
 
     private static SemaphoreSlim OperationGate(Fixture fixture) =>
         (SemaphoreSlim)typeof(RcloneMountCoordinator).GetMethod("OperationGate", BindingFlags.Instance | BindingFlags.NonPublic)!
@@ -473,7 +588,10 @@ public sealed class RcloneMountCoordinatorLifetimeTests
         };
         public RcloneMountCoordinator Coordinator { get; }
 
-        public Fixture() => Coordinator = new(Paths.RcloneExecutable, Paths.ConfigFile, Paths, Inventory);
+        public Fixture(TimeProvider? mountHealthClock = null) => Coordinator = new(Paths.RcloneExecutable, Paths.ConfigFile, Paths, Inventory)
+        {
+            MountHealthClock = mountHealthClock ?? TimeProvider.System,
+        };
 
         public async Task SeedPendingCacheAsync(MountDefinition definition)
         {
@@ -483,14 +601,20 @@ public sealed class RcloneMountCoordinatorLifetimeTests
             Directory.CreateDirectory(data);
             await File.WriteAllTextAsync(Path.Combine(data, "file.txt"), "pending upload");
             await File.WriteAllTextAsync(Path.Combine(metadata, "file.txt"), """{"Dirty":true,"Size":14}""");
-            await Field<MountRecoveryStore>(Coordinator, "_recovery").RecordAsync(definition, metadata, CancellationToken.None);
+            var fingerprint = File.Exists(Paths.ConfigFile)
+                ? "file:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(await File.ReadAllBytesAsync(Paths.ConfigFile)))
+                : null;
+            await Field<MountRecoveryStore>(Coordinator, "_recovery").RecordAsync(definition, metadata, CancellationToken.None, fingerprint);
         }
 
-        public object AddSession(Process process, MountDefinition definition)
+        public object AddSession(Process process, MountDefinition definition, bool withControl = false)
         {
             var type = typeof(RcloneMountCoordinator).GetNestedType("Session", BindingFlags.NonPublic)!;
+            var control = withControl ? Activator.CreateInstance(
+                typeof(RcloneMountCoordinator).GetNestedType("RcloneControl", BindingFlags.NonPublic)!,
+                "127.0.0.1:1", "fixture", "fixture") : null;
             var session = Activator.CreateInstance(type, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-                null, [process, definition, null], null)!;
+                null, [process, definition, control], null)!;
             var sessions = typeof(RcloneMountCoordinator).GetField("_sessions", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(Coordinator)!;
             Assert.True((bool)sessions.GetType().GetMethod("TryAdd")!.Invoke(sessions, [definition.Id, session])!);
             return session;
@@ -531,5 +655,13 @@ public sealed class RcloneMountCoordinatorLifetimeTests
         }
         public async Task<OperationResult<bool>> IsMountedAsync(MountTarget target, CancellationToken cancellationToken = default) =>
             Result.Success(CheckMounted is not null && await CheckMounted(target));
+    }
+
+    private sealed class HealthClock : TimeProvider
+    {
+        private long _timestamp;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => _timestamp;
+        internal void Advance(TimeSpan elapsed) => _timestamp += elapsed.Ticks;
     }
 }

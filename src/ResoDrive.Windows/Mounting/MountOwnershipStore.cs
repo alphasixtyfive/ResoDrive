@@ -61,8 +61,10 @@ internal sealed partial class MountOwnershipStore : IDisposable
 
     internal async Task<IReadOnlyList<OwnedMount>> LoadForRemoteWipeAsync(CancellationToken cancellationToken)
     {
-        var records = await TryReadAsync(_path, cancellationToken).ConfigureAwait(false) ??
-            await TryReadAsync(_backupPath, cancellationToken).ConfigureAwait(false);
+        var records = await RcloneFileAccess.ReadJournalAsync(() => TryReadAsync(_path, cancellationToken), cancellationToken)
+            .ConfigureAwait(false) ??
+            await RcloneFileAccess.ReadJournalAsync(() => TryReadAsync(_backupPath, cancellationToken), cancellationToken)
+                .ConfigureAwait(false);
         if (records is null && (File.Exists(_path) || File.Exists(_backupPath)))
             throw new IOException("Remote wipe cannot verify the recorded mount processes.");
         return records ?? [];
@@ -89,11 +91,13 @@ internal sealed partial class MountOwnershipStore : IDisposable
 
     private async Task<(IReadOnlyList<OwnedMount> Mounts, bool RecoveredFromBackup)> ReadAsync(CancellationToken cancellationToken)
     {
-        var primary = await TryReadAsync(_path, cancellationToken).ConfigureAwait(false);
+        var primary = await RcloneFileAccess.ReadJournalAsync(() => TryReadAsync(_path, cancellationToken), cancellationToken)
+            .ConfigureAwait(false);
         if (primary is not null)
             return (primary, false);
 
-        var backup = await TryReadAsync(_backupPath, cancellationToken).ConfigureAwait(false);
+        var backup = await RcloneFileAccess.ReadJournalAsync(() => TryReadAsync(_backupPath, cancellationToken), cancellationToken)
+            .ConfigureAwait(false);
         if (backup is not null) return (backup, true);
         if (File.Exists(_path) || File.Exists(_backupPath))
             throw new IOException("The recorded drive processes could not be read. Preserve the cache and repair the ownership records before continuing.");
@@ -124,7 +128,7 @@ internal sealed partial class MountOwnershipStore : IDisposable
                 throw new JsonException("Invalid drive process records.");
             return mounts;
         }
-        catch (Exception exception) when (exception is IOException or JsonException)
+        catch (Exception exception) when (!RcloneFileAccess.IsLocked(exception) && exception is IOException or JsonException)
         {
             return null;
         }
@@ -142,10 +146,13 @@ internal sealed partial class MountOwnershipStore : IDisposable
                 await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
                 stream.Flush(true);
             }
-            if (File.Exists(_path))
-                File.Replace(temporary, _path, recoveredFromBackup ? null : _backupPath, ignoreMetadataErrors: true);
-            else
-                File.Move(temporary, _path);
+            await RcloneFileAccess.CommitJournalAsync(() =>
+            {
+                if (File.Exists(_path))
+                    File.Replace(temporary, _path, recoveredFromBackup ? null : _backupPath, ignoreMetadataErrors: true);
+                else
+                    File.Move(temporary, _path);
+            }, cancellationToken).ConfigureAwait(false);
         }
         finally
         {

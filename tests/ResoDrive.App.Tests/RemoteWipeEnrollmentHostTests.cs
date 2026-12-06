@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.IO.Pipes;
 using System.Net;
 using System.Text;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ResoDrive.Core.Domain;
@@ -17,8 +18,10 @@ public sealed class RemoteWipeEnrollmentHostTests : IDisposable
     private readonly ApplicationPaths _paths = new(Path.Combine(
         Path.GetTempPath(), "resodrive-enrollment-host-" + Guid.NewGuid().ToString("N")));
 
-    [Fact]
-    public async Task FirstUpgradeEnrollsSavedAccountAndChecksForWipeBeforeAutomaticMounting()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FirstUpgradeEnrollsSavedAccountAndChecksForWipeBeforeAutomaticMounting(bool hasInvalidSibling)
     {
         _paths.EnsureCreated();
         var definition = new MountDefinition
@@ -34,6 +37,12 @@ public sealed class RemoteWipeEnrollmentHostTests : IDisposable
                 Mounts = [MountDefinitionMapper.ToSettings(definition)],
             }, 0);
             Assert.True(saved.Succeeded, saved.Error?.Message);
+        }
+        if (hasInvalidSibling)
+        {
+            var document = JsonNode.Parse(await File.ReadAllTextAsync(_paths.SettingsFile))!;
+            document["mounts"]!.AsArray().Add(new JsonObject { ["id"] = Guid.NewGuid().ToString() });
+            await File.WriteAllTextAsync(_paths.SettingsFile, document.ToJsonString());
         }
         await new DpapiSecretStore(_paths).SaveAsync("disposable-config-password");
         await File.WriteAllTextAsync(_paths.ConfigFile, "RCLONE_ENCRYPT_V0:\nDisposable encrypted config fixture");

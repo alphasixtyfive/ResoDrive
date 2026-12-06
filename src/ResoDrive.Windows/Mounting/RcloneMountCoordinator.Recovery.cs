@@ -219,7 +219,7 @@ public sealed partial class RcloneMountCoordinator
                 return automatic ? StartIntent.Manual : null;
             }
             if (_pausedRecovery.ContainsKey(id)) return null;
-            if (definition is { Enabled: true } && MountRecoveryStore.Matches(entry, definition)) return StartIntent.CacheRecovery;
+            if (definition is { Enabled: true } && MountRecoveryStore.MayReplay(entry, definition)) return StartIntent.CacheRecovery;
             Publish(new MountSnapshot
             {
                 MountId = id, Lifecycle = MountLifecycle.Failed,

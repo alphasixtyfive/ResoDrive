@@ -372,7 +372,7 @@ internal sealed partial class RcloneRcSessionFactory : IRcloneRcSessionFactory
         var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
         try
         {
-            if (!process.Start())
+            if (!HostProcessLaunch.Start(process))
                 throw new InvalidOperationException("Could not start the isolated rclone control process.");
         }
         catch
@@ -423,7 +423,7 @@ internal sealed partial class RcloneRcSessionFactory : IRcloneRcSessionFactory
         {
             "rcd", "--config", stagedConfigPath, "--ask-password=false",
             "--password-command", configPasswordCommand,
-            "--rc-addr", "127.0.0.1:0", "--rc-user", user, "--rc-pass", password
+            "--rc-addr", "127.0.0.1:0", "--rc-user", user
         }) startInfo.ArgumentList.Add(argument);
         foreach (var argument in RcloneUserAgentArguments.Create([]))
             startInfo.ArgumentList.Add(argument);
@@ -433,6 +433,7 @@ internal sealed partial class RcloneRcSessionFactory : IRcloneRcSessionFactory
                      .ToArray())
             startInfo.Environment.Remove(key);
         startInfo.Environment.Remove("_RCLONE_CONFIG_KEY_FILE");
+        startInfo.Environment["RCLONE_RC_PASS"] = password;
         return startInfo;
     }
 
@@ -488,7 +489,7 @@ internal sealed class RcloneRcSession : IRcloneRcSession
     public RcloneRcSession(Process process, Uri endpoint, string user, string password)
     {
         _process = process;
-        _client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
+        _client = new HttpClient(RcloneLoopbackTransport.CreateHandler(process.Id))
         {
             BaseAddress = endpoint,
             Timeout = RequestTimeout

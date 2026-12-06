@@ -22,6 +22,30 @@ public sealed class DirtyCacheReaderTests : IDisposable
     }
 
     [Fact]
+    public void RecentDisplayScanIsReusableOnlyForTheSameScopeAndEngineFileCount()
+    {
+        string Statistics(string metadata, long files) => JsonSerializer.Serialize(new
+        {
+            opt = new { CacheMode = 3 },
+            diskCache = new { pathMeta = metadata, files },
+        });
+        var metadataFile = Path.Combine(Metadata, "open.txt");
+        File.WriteAllText(metadataFile, """{"Dirty":false,"Size":100}""");
+        var first = DirtyCacheReader.ReadFromStatistics(Statistics(Metadata, 1), Cache, null, CancellationToken.None);
+        File.WriteAllText(metadataFile, """{"Dirty":true,"Size":100}""");
+
+        Assert.Same(first, DirtyCacheReader.ReadFromStatistics(Statistics(Metadata, 1), Cache, first, CancellationToken.None));
+        Assert.Single(DirtyCacheReader.ReadFromStatistics(Statistics(Metadata, 1), Cache, null, CancellationToken.None).Files);
+        Assert.Single(DirtyCacheReader.ReadFromStatistics(Statistics(Metadata, 2), Cache, first, CancellationToken.None).Files);
+        var sibling = Path.Combine(Cache, "vfsMeta", "other");
+        Directory.CreateDirectory(sibling);
+        File.WriteAllText(Path.Combine(sibling, "other.txt"), """{"Dirty":true,"Size":10}""");
+        var current = DirtyCacheReader.ReadFromStatistics(Statistics(sibling, 1), Cache, first, CancellationToken.None);
+        Assert.Equal(sibling, current.MetadataPath);
+        Assert.Equal("other.txt", Assert.Single(current.Files).RelativePath);
+    }
+
+    [Fact]
     public void IncompleteMetadataCannotBeMistakenForACleanFile()
     {
         File.WriteAllText(Path.Combine(Metadata, "file.txt"), "{\"Size\":100}");

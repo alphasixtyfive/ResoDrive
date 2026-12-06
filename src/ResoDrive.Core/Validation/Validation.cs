@@ -10,7 +10,10 @@ public sealed record ValidationIssue(
     string Code,
     string Message,
     string? Field = null,
-    ValidationSeverity Severity = ValidationSeverity.Error);
+    ValidationSeverity Severity = ValidationSeverity.Error)
+{
+    public string? RelatedField { get; init; }
+}
 
 public sealed class ValidationResult
 {

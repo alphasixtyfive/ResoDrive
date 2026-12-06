@@ -10,19 +10,19 @@ public static class ProcessRunner
     internal const int MaximumLogLineCharacters = 64 * 1024;
     private static readonly TimeSpan ForcedStopTimeout = TimeSpan.FromSeconds(3);
 
-    public static async Task<ProcessRunResult> RunAsync(
+    public static Task<ProcessRunResult> RunAsync(
         string executablePath,
         IEnumerable<string> arguments,
         TimeSpan timeout,
         CancellationToken cancellationToken = default) =>
-        await RunAsync(
+        RunAsync(
             executablePath,
             arguments,
             timeout,
             standardInput: null,
             environment: null,
             standardErrorLineReceived: null,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken);
 
     public static Task<ProcessRunResult> RunAsync(
         string executablePath,
@@ -40,14 +40,35 @@ public static class ProcessRunner
             standardErrorLineReceived: null,
             cancellationToken);
 
-    public static async Task<ProcessRunResult> RunAsync(
+    public static Task<ProcessRunResult> RunAsync(
         string executablePath,
         IEnumerable<string> arguments,
         TimeSpan timeout,
         string? standardInput,
         IReadOnlyDictionary<string, string>? environment,
         Action<string>? standardErrorLineReceived,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        RunCoreAsync(executablePath, arguments, timeout, standardInput, environment, standardErrorLineReceived,
+            ownJob: false, cancellationToken);
+
+    internal static Task<ProcessRunResult> RunInJobAsync(
+        string executablePath,
+        IEnumerable<string> arguments,
+        TimeSpan timeout,
+        Action<string>? standardErrorLineReceived,
+        CancellationToken cancellationToken) =>
+        RunCoreAsync(executablePath, arguments, timeout, standardInput: null, environment: null,
+            standardErrorLineReceived, ownJob: true, cancellationToken);
+
+    private static async Task<ProcessRunResult> RunCoreAsync(
+        string executablePath,
+        IEnumerable<string> arguments,
+        TimeSpan timeout,
+        string? standardInput,
+        IReadOnlyDictionary<string, string>? environment,
+        Action<string>? standardErrorLineReceived,
+        bool ownJob,
+        CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(executablePath);
         ArgumentNullException.ThrowIfNull(arguments);
@@ -77,18 +98,21 @@ public static class ProcessRunner
             }
         }
 
-        using var process = new Process { StartInfo = startInfo };
-        var started = await Task.Run(process.Start, cancellationToken).ConfigureAwait(false);
-        if (!started)
+        using var job = ownJob ? await Task.Run(() => JobBoundProcess.Start(startInfo), cancellationToken).ConfigureAwait(false) : null;
+        using var ordinaryProcess = ownJob ? null : new Process { StartInfo = startInfo };
+        if (ordinaryProcess is not null && !await Task.Run(() => HostProcessLaunch.Start(ordinaryProcess), cancellationToken).ConfigureAwait(false))
         {
             throw new InvalidOperationException($"Could not start '{Path.GetFileName(executablePath)}'.");
         }
+        var process = job?.Process ?? ordinaryProcess!;
+        var standardOutput = job?.StandardOutput ?? process.StandardOutput;
+        var standardError = job?.StandardError ?? process.StandardError;
 
         var output = new OutputCapture();
         var error = new OutputCapture();
-        var outputTask = ReadBoundedAsync(process.StandardOutput, output, linkedSource.Token);
+        var outputTask = ReadBoundedAsync(standardOutput, output, linkedSource.Token);
         var errorTask = ReadBoundedAsync(
-            process.StandardError,
+            standardError,
             standardErrorLineReceived,
             error,
             linkedSource.Token);
@@ -107,6 +131,7 @@ public static class ProcessRunner
             }
 
             await process.WaitForExitAsync(linkedSource.Token).ConfigureAwait(false);
+            job?.Stop();
             // A child can inherit the pipes and keep them open after its parent
             // exits. Output draining belongs to the same execution deadline.
             await drain.WaitAsync(linkedSource.Token).ConfigureAwait(false);
@@ -115,19 +140,19 @@ public static class ProcessRunner
         catch (OperationCanceledException) when (timeoutSource.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
             timedOut = true;
-            await StopProcessAsync(process).ConfigureAwait(false);
+            await StopProcessAsync(process, job, executablePath).ConfigureAwait(false);
         }
         catch
         {
-            await StopProcessAsync(process).ConfigureAwait(false);
+            await StopProcessAsync(process, job, executablePath).ConfigureAwait(false);
             throw;
         }
         finally
         {
             // Closing our readers interrupts outstanding pipe reads. Do not wait
             // indefinitely for a descendant or an observer that ignores cancellation.
-            process.StandardOutput.Dispose();
-            process.StandardError.Dispose();
+            standardOutput.Dispose();
+            standardError.Dispose();
         }
 
         return new ProcessRunResult(process.ExitCode, output.ToString(), error.ToString(), timedOut);
@@ -231,9 +256,10 @@ public static class ProcessRunner
         }
     }
 
-    private static async Task StopProcessAsync(Process process)
+    private static async Task StopProcessAsync(Process process, JobBoundProcess? job, string executablePath)
     {
-        ProcessTermination.TryKillTree(process);
+        if (job is null) ProcessTermination.TryKillTree(process);
+        else job.Stop();
 
         if (!await ProcessTermination.WaitForExitAsync(
                 process,
@@ -242,7 +268,7 @@ public static class ProcessRunner
             .ConfigureAwait(false))
         {
             throw new InvalidOperationException(
-                $"'{Path.GetFileName(process.StartInfo.FileName)}' could not be terminated.");
+                $"'{Path.GetFileName(executablePath)}' could not be terminated.");
         }
     }
 }

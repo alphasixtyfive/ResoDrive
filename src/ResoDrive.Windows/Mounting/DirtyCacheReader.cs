@@ -13,6 +13,7 @@ internal sealed class CacheMetadataException(string metadataRoot, string metadat
 internal sealed record DirtyCacheStatus(string? MetadataPath, IReadOnlyList<MountUploadFile> Files)
 {
     internal static DirtyCacheStatus Empty { get; } = new(null, []);
+    internal long? EngineFileCount { get; init; }
 }
 
 internal static class DirtyCacheReader
@@ -20,7 +21,7 @@ internal static class DirtyCacheReader
     private const int MaximumEntries = 100_000;
     private const int MaximumMetadataBytes = 1024 * 1024;
 
-    internal static DirtyCacheStatus ReadFromStatistics(string statistics, string cacheRoot, CancellationToken token)
+    internal static DirtyCacheStatus ReadFromStatistics(string statistics, string cacheRoot, DirtyCacheStatus? previous, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         using var document = JsonDocument.Parse(statistics);
@@ -33,13 +34,16 @@ internal static class DirtyCacheReader
             !cache.TryGetProperty("pathMeta", out var metadata) || metadata.ValueKind != JsonValueKind.String)
             throw new JsonException("Missing cache metadata location.");
         var path = ValidatePath(metadata.GetString()!, cacheRoot);
+        var engineFiles = VfsTransferStatus.Count(cache, "files");
         if (!Directory.Exists(path))
         {
-            if (VfsTransferStatus.Count(cache, "files") != 0)
+            if (engineFiles != 0)
                 throw new IOException("Cache metadata is unavailable.");
-            return new(path, []);
+            return new(path, []) { EngineFileCount = engineFiles };
         }
-        return Read(path, cacheRoot, token);
+        if (previous is not null && previous.EngineFileCount == engineFiles &&
+            string.Equals(previous.MetadataPath, path, StringComparison.OrdinalIgnoreCase)) return previous;
+        return Read(path, cacheRoot, token) with { EngineFileCount = engineFiles };
     }
 
     internal static DirtyCacheStatus Read(string metadataPath, string cacheRoot, CancellationToken token,

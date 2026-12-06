@@ -52,9 +52,9 @@ public sealed class RemoteWipeEnrollmentService
 
             // A UI operation may have saved new settings while the host was awaiting this lock.
             using var store = new AtomicSettingsStore(_paths);
-            var settings = await store.LoadAsync(cancellationToken).ConfigureAwait(false);
-            if (!settings.Succeeded || settings.Value is null) throw new IOException("The connection settings are unavailable.");
-            var currentIds = settings.Value.Mounts
+            var settings = await store.LoadForRuntimeAsync(cancellationToken).ConfigureAwait(false);
+            if (!settings.Succeeded || settings.Value is not { } runtime) throw new IOException("The connection settings are unavailable.");
+            var currentIds = runtime.Settings.Mounts
                 .Where(mount => definitions.Any(definition => definition.Id.Value == mount.Id && definition.RemoteName == mount.RemoteName))
                 .Select(mount => mount.Id).ToHashSet();
             var currentDefinitions = definitions.Where(definition => currentIds.Contains(definition.Id.Value)).ToArray();

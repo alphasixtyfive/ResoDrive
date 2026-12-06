@@ -117,16 +117,25 @@ public partial class MainWindow
                 return;
             }
 
-            var previousSettings = _settings;
-            var imported = await _store.ImportAsync(dialog.FileName, _lifetimeCancellation.Token);
-            if (!imported.Succeeded || imported.Value is null)
+            var imported = await _store.ImportWithBackupAsync(dialog.FileName, _lifetimeCancellation.Token);
+            if (!imported.Succeeded || imported.Value is not { } receipt)
                 throw new InvalidOperationException(
                     imported.Error?.Message ?? "The settings file could not be imported.");
 
-            _settings = imported.Value;
+            _settings = receipt.Settings;
             var reload = await HostClient.SendAsync(new HostRequest("reload"), _lifetimeCancellation.Token);
             if (!reload.Succeeded)
             {
+                if (receipt.PreviousSettings is not { } previousSettings)
+                {
+                    LoadSettingsControls();
+                    LoadHostStatus(reload);
+                    UpdateTrayStatus();
+                    ShowError("Imported settings saved but not activated",
+                        $"{reload.ErrorMessage ?? "The background host rejected the imported settings."}\n\n" +
+                        $"The complete previous settings were saved in {receipt.PreviousFile}.");
+                    return;
+                }
                 var rollback = await _store.SaveAsync(
                     previousSettings,
                     _settings.Revision,

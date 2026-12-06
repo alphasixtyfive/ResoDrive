@@ -71,9 +71,9 @@ public partial class MainWindow
                     );
                     _hostUnavailableReported = true;
                 }
-                ShowHostInterrupted(detail, recoveryExhausted: false);
-                if (response.InitializationErrorCode is not null ||
-                    response.ErrorCode?.Equals("host.unavailable", StringComparison.OrdinalIgnoreCase) == true)
+                var automaticRetry = CanRetryHost(response);
+                ShowHostInterrupted(detail, automaticRetry);
+                if (automaticRetry)
                     await TryRecoverHostAsync();
             }
         }
@@ -87,22 +87,13 @@ public partial class MainWindow
     {
         if (_hostRecoveryBusy || !CanInteractWithHost)
             return;
-        if (userInitiated)
-            _hostRecoveryAttempts = 0;
-        if (_hostRecoveryAttempts >= MaximumAutomaticHostRecoveryAttempts)
-        {
-            ShowHostInterrupted(null, recoveryExhausted: true);
-            return;
-        }
+        if (userInitiated) _hostConnection.ResetRecoveryBackoff();
+        if (!_hostConnection.ShouldAttemptRecovery) return;
 
         _hostRecoveryBusy = true;
-        var attempt = ++_hostRecoveryAttempts;
         var recoveryToken = _hostConnection.Token;
         try
         {
-            ShowHostInterrupted(null, recoveryExhausted: false);
-            if (attempt > 1)
-                await Task.Delay(TimeSpan.FromSeconds(attempt - 1), recoveryToken);
             var response = await EnsureHostAsync();
             if (!CanInteractWithHost) return;
             if (response.InitializationErrorCode is not null)
@@ -128,20 +119,16 @@ public partial class MainWindow
                 return;
             }
 
-            ShowHostInterrupted(
-                response.InitializationErrorMessage ?? response.ErrorMessage,
-                recoveryExhausted: attempt >= MaximumAutomaticHostRecoveryAttempts);
+            _hostConnection.RecordRecoveryFailure();
+            ShowHostInterrupted(response.InitializationErrorMessage ?? response.ErrorMessage, CanRetryHost(response));
         }
         catch (OperationCanceledException exception) when (exception.CancellationToken.IsCancellationRequested)
         {
         }
         catch (Exception exception)
         {
-            ShowHostInterrupted(
-                exception.Message,
-                recoveryExhausted: attempt >= MaximumAutomaticHostRecoveryAttempts);
-            if (attempt >= MaximumAutomaticHostRecoveryAttempts)
-                _model.AddLogEntry("Host recovery paused", exception.Message, LogSeverity.Error);
+            _hostConnection.RecordRecoveryFailure();
+            ShowHostInterrupted(exception.Message, automaticRetry: true);
         }
         finally
         {
@@ -151,18 +138,22 @@ public partial class MainWindow
 
     private void ShowHostConnected()
     {
-        _hostRecoveryAttempts = 0;
+        _hostConnection.ResetRecoveryBackoff();
         HostRecoveryBanner.Visibility = Visibility.Collapsed;
         HostRetryButton.Visibility = Visibility.Collapsed;
     }
 
-    private void ShowHostInterrupted(string? detail, bool recoveryExhausted)
+    private static bool CanRetryHost(HostResponse response) =>
+        response.InitializationErrorCode is not null ||
+        response.ErrorCode is "host.unavailable" or "host.connection_lost" or "host.response_timeout";
+
+    private void ShowHostInterrupted(string? detail, bool automaticRetry)
     {
         HostRecoveryBanner.Visibility = Visibility.Visible;
-        HostRetryButton.Visibility = recoveryExhausted ? Visibility.Visible : Visibility.Collapsed;
-        SetLiveText(HostRecoveryText, recoveryExhausted
-            ? $"Connection interrupted. Automatic recovery paused.{FormatHostDetail(detail)}"
-            : $"Connection interrupted. Reconnecting…{FormatHostDetail(detail)}");
+        HostRetryButton.Visibility = Visibility.Visible;
+        SetLiveText(HostRecoveryText, automaticRetry
+            ? $"Connection interrupted. ResoDrive will keep trying.{FormatHostDetail(detail)}"
+            : $"Connection interrupted.{FormatHostDetail(detail)}");
     }
 
     private static string FormatHostDetail(string? detail) =>

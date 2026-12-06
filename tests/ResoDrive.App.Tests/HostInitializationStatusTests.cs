@@ -114,8 +114,6 @@ public sealed class HostInitializationStatusTests : IDisposable
         var metadata = Path.Combine(_paths.Cache, "vfsMeta", recovering.RemoteName);
         Directory.CreateDirectory(metadata);
         await File.WriteAllTextAsync(Path.Combine(metadata, "pending.txt"), """{"Dirty":true,"Size":10}""");
-        using (var recovery = new MountRecoveryStore(_paths))
-            await recovery.RecordAsync(recovering, metadata, CancellationToken.None);
         await File.WriteAllTextAsync(_paths.RcloneExecutable, "Preflight fixture; never launched.");
         await File.WriteAllTextAsync(_paths.ConfigFile, """
             [recovering]
@@ -126,6 +124,9 @@ public sealed class HostInitializationStatusTests : IDisposable
             type = webdav
             url = https://independent.example/
             """);
+        var fingerprint = "file:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(await File.ReadAllBytesAsync(_paths.ConfigFile)));
+        using (var recovery = new MountRecoveryStore(_paths))
+            await recovery.RecordAsync(recovering, metadata, CancellationToken.None, fingerprint);
         var recoveryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseRecovery = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var coordinator = new RcloneMountCoordinator(_paths.RcloneExecutable, _paths.ConfigFile,
@@ -257,6 +258,92 @@ public sealed class HostInitializationStatusTests : IDisposable
         {
             await worker.StopAsync(CancellationToken.None);
         }
+    }
+
+    [Fact]
+    public async Task UnreadableDriveRecoveryKeepsTheHostAliveAndProtectsUploadsUntilReload()
+    {
+        _paths.EnsureCreated();
+        var journal = Path.Combine(_paths.Root, "mount-upload-recovery.json");
+        await File.WriteAllTextAsync(journal, "unreadable primary");
+        await File.WriteAllTextAsync(journal + ".bak", "unreadable backup");
+        using var http = new HttpClient(new NoNetworkHandler());
+        using var worker = new Worker(_paths, NullLogger<Worker>.Instance,
+            new TestLifetime(), new RemoteWipeClient(http));
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            HostResponse status;
+            do
+            {
+                status = await SendAsync("status", deadline.Token);
+                if (status.InitializationErrorCode is not null) break;
+                await Task.Delay(25, deadline.Token);
+            } while (true);
+
+            Assert.True(status.Succeeded);
+            Assert.Equal("mount.recovery_unavailable", status.InitializationErrorCode);
+            Assert.False(HostStatusPresentation.HasUsableMountStatus(status));
+            Assert.Equal("mount.upload_status_unknown",
+                (await SendRequestAsync(new HostRequest("shutdown", Confirmed: true), deadline.Token)).ErrorCode);
+            Assert.Equal("unreadable primary", await File.ReadAllTextAsync(journal, deadline.Token));
+            Assert.Equal("unreadable backup", await File.ReadAllTextAsync(journal + ".bak", deadline.Token));
+
+            await File.WriteAllTextAsync(journal, "[]", deadline.Token);
+            var reloaded = await SendAsync("reload", deadline.Token);
+            Assert.True(reloaded.Succeeded, reloaded.ErrorMessage);
+            Assert.True(HostStatusPresentation.HasUsableMountStatus(await SendAsync("status", deadline.Token)));
+        }
+        finally { await worker.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task InvalidDriveDoesNotHideHealthyDriveOrRemoveItOnAPartialReload()
+    {
+        _paths.EnsureCreated();
+        var goodId = Guid.NewGuid();
+        var badId = Guid.NewGuid();
+        var settings = new ManagerSettings
+        {
+            Mounts = [
+                new MountSettings
+                {
+                    Id = goodId, DisplayName = "Independent drive", RemoteName = "good",
+                    Target = new MountTargetSettings { DriveLetter = 'R' },
+                },
+                new MountSettings { Id = badId, DisplayName = "Broken drive", RemoteName = "broken" },
+            ],
+        };
+        await File.WriteAllTextAsync(_paths.SettingsFile, JsonSerializer.Serialize(settings));
+        using var http = new HttpClient(new NoNetworkHandler());
+        using var worker = new Worker(_paths, NullLogger<Worker>.Instance,
+            new TestLifetime(), new RemoteWipeClient(http));
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            HostResponse status;
+            do
+            {
+                status = await SendAsync("status", deadline.Token);
+                if (HostStatusPresentation.HasUsableMountStatus(status) && status.Mounts?.Count > 0) break;
+                Assert.Null(status.InitializationErrorCode);
+                await Task.Delay(25, deadline.Token);
+            } while (true);
+            Assert.Equal(goodId, Assert.Single(status.Mounts!).MountId);
+
+            var invalidReplacement = settings with
+            {
+                Mounts = [settings.Mounts[0] with { Target = new MountTargetSettings() }, settings.Mounts[1]],
+            };
+            await File.WriteAllTextAsync(_paths.SettingsFile, JsonSerializer.Serialize(invalidReplacement), deadline.Token);
+            var reloaded = await SendAsync("reload", deadline.Token);
+
+            Assert.Equal("settings.drive_repair_required", reloaded.ErrorCode);
+            Assert.Equal(goodId, Assert.Single((await SendAsync("status", deadline.Token)).Mounts!).MountId);
+        }
+        finally { await worker.StopAsync(CancellationToken.None); }
     }
 
     [Fact]

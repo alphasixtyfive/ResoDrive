@@ -59,7 +59,7 @@ public sealed class VfsControlIntegrationTests
             VfsTransferStatus? status;
             do
             {
-                status = await VfsStatusReader.ReadAsync(endpoint, "fixture", password, cache, deadline.Token);
+                status = await VfsStatusReader.ReadAsync(endpoint, "fixture", password, cache, process.Id, deadline.Token);
                 if (status is null) await Task.Delay(100, deadline.Token);
             } while (status is null);
 
@@ -89,7 +89,7 @@ public sealed class VfsControlIntegrationTests
                     { await Task.Delay(50, deadline.Token); }
                 }
                 await File.AppendAllTextAsync(metadata, ",\n\"Dirty\":false\n}", deadline.Token);
-                var observation = await VfsStatusReader.ObserveAsync(endpoint, "fixture", password, cache, deadline.Token);
+                var observation = await VfsStatusReader.ObserveAsync(endpoint, "fixture", password, cache, process.Id, deadline.Token);
                 Assert.Null(observation.Status);
                 Assert.NotNull(observation.MetadataError);
                 var result = await CacheEntryRecovery.RecoverAsync(observation.MetadataError, cache, data, Path.Combine(root, "recovery"),
@@ -98,15 +98,15 @@ public sealed class VfsControlIntegrationTests
                     async (_, token) => Assert.Equal("disposable local data", await client.GetStringAsync(fileUri, token)),
                     null, deadline.Token);
                 Assert.True(result.Recovered, result.Failure?.ToString() ?? result.Message);
-                var repaired = await VfsStatusReader.ObserveAsync(endpoint, "fixture", password, cache, deadline.Token);
+                var repaired = await VfsStatusReader.ObserveAsync(endpoint, "fixture", password, cache, process.Id, deadline.Token);
                 Assert.Null(repaired.MetadataError);
                 Assert.NotNull(repaired.Status);
                 Assert.False(repaired.Status.NeedsAttention);
                 Assert.Contains("\"Dirty\":false", await File.ReadAllTextAsync(Path.Combine(result.BackupDirectory!, "metadata.original.bin")), StringComparison.Ordinal);
             }
-            Assert.False(await VfsStatusReader.RequestQuitAsync(endpoint, "fixture", "wrong-password", deadline.Token));
+            Assert.False(await VfsStatusReader.RequestQuitAsync(endpoint, "fixture", "wrong-password", process.Id, deadline.Token));
             Assert.False(process.HasExited);
-            Assert.True(await VfsStatusReader.RequestQuitAsync(endpoint, "fixture", password, deadline.Token));
+            Assert.True(await VfsStatusReader.RequestQuitAsync(endpoint, "fixture", password, process.Id, deadline.Token));
             await process.WaitForExitAsync(deadline.Token);
             Assert.Equal(0, process.ExitCode);
             Assert.Equal("disposable local data", await File.ReadAllTextAsync(Path.Combine(data, "sentinel.txt")));

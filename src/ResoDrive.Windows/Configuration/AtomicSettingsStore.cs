@@ -8,7 +8,9 @@ using ResoDrive.Core.Validation;
 
 namespace ResoDrive.Windows;
 
-public sealed class AtomicSettingsStore : IDisposable
+public sealed record SettingsImportReceipt(ManagerSettings Settings, ManagerSettings? PreviousSettings, string? PreviousFile);
+
+public sealed partial class AtomicSettingsStore : IDisposable
 {
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
@@ -31,19 +33,22 @@ public sealed class AtomicSettingsStore : IDisposable
     }
 
     public async Task<OperationResult<ManagerSettings>> LoadAsync(CancellationToken cancellationToken = default)
+        => RequireCompleteSettings(await LoadForRuntimeAsync(cancellationToken).ConfigureAwait(false));
+
+    public async Task<OperationResult<RuntimeSettings>> LoadForRuntimeAsync(CancellationToken cancellationToken = default)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return (await LoadCoreAsync(cancellationToken).ConfigureAwait(false)).Result;
+            return (await LoadRuntimeCoreAsync(cancellationToken).ConfigureAwait(false)).Result;
         }
         catch (UnauthorizedAccessException exception)
         {
-            return Result.Failure<ManagerSettings>("settings.access_denied", exception.Message);
+            return Result.Failure<RuntimeSettings>("settings.access_denied", exception.Message);
         }
         catch (IOException exception)
         {
-            return Result.Failure<ManagerSettings>("settings.io", exception.Message, true);
+            return Result.Failure<RuntimeSettings>("settings.io", exception.Message, true);
         }
         finally
         {
@@ -69,8 +74,8 @@ public sealed class AtomicSettingsStore : IDisposable
                     candidate.Error.Message);
             }
 
-            var loaded = await LoadCoreAsync(cancellationToken).ConfigureAwait(false);
-            var existing = loaded.Result;
+            var loaded = await LoadRuntimeCoreAsync(cancellationToken).ConfigureAwait(false);
+            var existing = RequireCompleteSettings(loaded.Result);
             if (!existing.Succeeded || existing.Value is null)
             {
                 return Result.Failure<ManagerSettings>(
@@ -111,6 +116,16 @@ public sealed class AtomicSettingsStore : IDisposable
         string sourcePath,
         CancellationToken cancellationToken = default)
     {
+        var imported = await ImportWithBackupAsync(sourcePath, cancellationToken).ConfigureAwait(false);
+        return imported.Value is { } receipt
+            ? Result.Success(receipt.Settings)
+            : Result.Failure<ManagerSettings>(imported.Error!.Code, imported.Error.Message, imported.Error.IsTransient);
+    }
+
+    public async Task<OperationResult<SettingsImportReceipt>> ImportWithBackupAsync(
+        string sourcePath,
+        CancellationToken cancellationToken = default)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -119,13 +134,13 @@ public sealed class AtomicSettingsStore : IDisposable
             var source = Path.GetFullPath(sourcePath);
             if (!File.Exists(source))
             {
-                return Result.Failure<ManagerSettings>(
+                return Result.Failure<SettingsImportReceipt>(
                     "settings.import_missing",
                     "The selected settings file no longer exists.");
             }
             if (string.Equals(source, Path.GetFullPath(_path), StringComparison.OrdinalIgnoreCase))
             {
-                return Result.Failure<ManagerSettings>(
+                return Result.Failure<SettingsImportReceipt>(
                     "settings.import_same_file",
                     "Choose an exported settings file instead of the active ResoDrive settings file.");
             }
@@ -144,31 +159,34 @@ public sealed class AtomicSettingsStore : IDisposable
                 /* Validate the private staged bytes that will become active, not a
                    separately reopened source that could change between operations. */
                 File.Copy(source, stagedPath, overwrite: false);
-                var imported = await TryReadAsync(stagedPath, cancellationToken).ConfigureAwait(false);
+                var imported = await TryReadAsync<ManagerSettings>(stagedPath, cancellationToken).ConfigureAwait(false);
                 if (imported is null)
                 {
-                    return Result.Failure<ManagerSettings>(
+                    return Result.Failure<SettingsImportReceipt>(
                         "settings.import_invalid",
                         "The selected file is not readable ResoDrive settings JSON.");
                 }
                 var validated = ValidateSettings(imported);
                 if (!validated.Succeeded || validated.Value is null)
                 {
-                    return Result.Failure<ManagerSettings>(
+                    return Result.Failure<SettingsImportReceipt>(
                         "settings.import_invalid",
                         validated.Error?.Message ?? "The selected settings file is invalid.");
                 }
-                var existing = (await LoadCoreAsync(cancellationToken).ConfigureAwait(false)).Result;
-                if (!existing.Succeeded || existing.Value is null)
+                var existing = await LoadRuntimeCoreAsync(cancellationToken).ConfigureAwait(false);
+                if (existing.Result.Value is not { } previous)
                 {
-                    return Result.Failure<ManagerSettings>(
-                        existing.Error?.Code ?? "settings.load_failed",
-                        existing.Error?.Message ?? "The current settings could not be loaded.");
+                    return Result.Failure<SettingsImportReceipt>(
+                        existing.Result.Error?.Code ?? "settings.load_failed",
+                        existing.Result.Error?.Message ?? "The current settings could not be loaded.");
                 }
+                if (existing.RecoveredFromBackup && previous.DriveIssues.Count != 0)
+                    return Result.Failure<SettingsImportReceipt>("settings.drive_repair_required",
+                        "The active settings revision could not be read and its backup contains drive entries that need repair.");
                 var updated = validated.Value with
                 {
                     SchemaVersion = ManagerSettings.CurrentSchemaVersion,
-                    Revision = checked(existing.Value.Revision + 1)
+                    Revision = checked(previous.Settings.Revision + 1)
                 };
                 await using (var stream = new FileStream(
                     stagedPath,
@@ -186,11 +204,17 @@ public sealed class AtomicSettingsStore : IDisposable
                     await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
                     stream.Flush(flushToDisk: true);
                 }
-                if (File.Exists(_path))
+                cancellationToken.ThrowIfCancellationRequested();
+                var hadPrimary = File.Exists(_path);
+                if (hadPrimary)
                     File.Replace(stagedPath, _path, previousPath, ignoreMetadataErrors: true);
                 else
                     File.Move(stagedPath, _path);
-                return Result.Success(updated);
+                // The original bytes remain available for manual recovery. A
+                // filtered runtime view must never become a rollback document.
+                return Result.Success(new SettingsImportReceipt(updated,
+                    previous.DriveIssues.Count == 0 ? previous.Settings : null,
+                    hadPrimary ? previousPath : null));
             }
             finally
             {
@@ -200,15 +224,15 @@ public sealed class AtomicSettingsStore : IDisposable
         }
         catch (IOException exception)
         {
-            return Result.Failure<ManagerSettings>("settings.import_io", exception.Message, true);
+            return Result.Failure<SettingsImportReceipt>("settings.import_io", exception.Message, true);
         }
         catch (UnauthorizedAccessException exception)
         {
-            return Result.Failure<ManagerSettings>("settings.import_access_denied", exception.Message);
+            return Result.Failure<SettingsImportReceipt>("settings.import_access_denied", exception.Message);
         }
         catch (ArgumentException exception)
         {
-            return Result.Failure<ManagerSettings>("settings.import_invalid_path", exception.Message);
+            return Result.Failure<SettingsImportReceipt>("settings.import_invalid_path", exception.Message);
         }
         finally
         {
@@ -218,42 +242,15 @@ public sealed class AtomicSettingsStore : IDisposable
 
     public void Dispose() => _gate.Dispose();
 
-    private async Task<(OperationResult<ManagerSettings> Result, bool RecoveredFromBackup)> LoadCoreAsync(
-        CancellationToken cancellationToken)
+    private static OperationResult<ManagerSettings> RequireCompleteSettings(OperationResult<RuntimeSettings> loaded)
     {
-        var primaryExists = File.Exists(_path);
-        var backupPath = _path + ".bak";
-        if (!primaryExists && !File.Exists(backupPath))
-        {
-            return (Result.Success(new ManagerSettings()), false);
-        }
-
-        var primary = primaryExists
-            ? await TryReadAsync(_path, cancellationToken).ConfigureAwait(false)
-            : null;
-        if (primary is not null)
-        {
-            var validated = ValidateSettings(primary);
-            if (validated.Succeeded || validated.Error?.Code == "settings.unsupported_schema")
-            {
-                return (validated, false);
-            }
-        }
-
-        var backup = File.Exists(backupPath)
-            ? await TryReadAsync(backupPath, cancellationToken).ConfigureAwait(false)
-            : null;
-        if (backup is not null)
-        {
-            var validatedBackup = ValidateSettings(backup);
-            if (validatedBackup.Succeeded || validatedBackup.Error?.Code == "settings.unsupported_schema")
-            {
-                return (validatedBackup, true);
-            }
-        }
-        return (Result.Failure<ManagerSettings>(
-            "settings.corrupt",
-            "Both settings.json and its backup are unreadable or invalid. Automatic mount and sync are disabled."), false);
+        if (loaded.Value is not { } runtime)
+            return Result.Failure<ManagerSettings>(loaded.Error!.Code, loaded.Error.Message, loaded.Error.IsTransient);
+        // Never let a caller save the runtime view over the full original document.
+        if (runtime.DriveIssues.Count != 0)
+            return Result.Failure<ManagerSettings>("settings.drive_repair_required",
+                "Some drive entries in settings.json need repair. Your original settings have been preserved.");
+        return Result.Success(runtime.Settings);
     }
 
     private static OperationResult<ManagerSettings> ValidateSettings(ManagerSettings settings)
@@ -298,7 +295,7 @@ public sealed class AtomicSettingsStore : IDisposable
             : Result.Failure<ManagerSettings>("settings.invalid", catalog.Issues[0].Message);
     }
 
-    private static async Task<ManagerSettings?> TryReadAsync(string path, CancellationToken cancellationToken)
+    private static async Task<T?> TryReadAsync<T>(string path, CancellationToken cancellationToken) where T : class
     {
         try
         {
@@ -309,7 +306,7 @@ public sealed class AtomicSettingsStore : IDisposable
                 FileShare.Read,
                 16 * 1024,
                 FileOptions.Asynchronous | FileOptions.SequentialScan);
-            return await JsonSerializer.DeserializeAsync<ManagerSettings>(
+            return await JsonSerializer.DeserializeAsync<T>(
                 stream,
                 SerializerOptions,
                 cancellationToken).ConfigureAwait(false);
@@ -318,7 +315,7 @@ public sealed class AtomicSettingsStore : IDisposable
         {
             return null;
         }
-        catch (IOException)
+        catch (IOException exception) when (!RcloneFileAccess.IsLocked(exception))
         {
             return null;
         }
