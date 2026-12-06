@@ -1,8 +1,4 @@
-using System.Diagnostics;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
 using System.Text.Json;
-using Microsoft.Win32.SafeHandles;
 
 namespace ResoDrive.Windows;
 
@@ -10,8 +6,6 @@ internal sealed record OwnedMount(Guid MountId, int ProcessId, DateTime StartTim
 
 internal sealed partial class MountOwnershipStore : IDisposable
 {
-    private const uint QueryLimitedInformation = 0x1000;
-    private const uint StillActive = 259;
     private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private readonly string _path;
     private readonly string _backupPath;
@@ -64,120 +58,6 @@ internal sealed partial class MountOwnershipStore : IDisposable
             _gate.Release();
         }
     }
-
-    public static Process? TryOpenVerified(OwnedMount owned)
-    {
-        using var identity = OpenProcess(QueryLimitedInformation, false, owned.ProcessId);
-        if (!HasExactCreationTime(owned, identity)) return null;
-        Process? process = null;
-        try
-        {
-            process = Process.GetProcessById(owned.ProcessId);
-            // Windows can rename a running image during a normal rclone runtime
-            // update. The loader still exposes its original path to a monitorable
-            // process, even when the kernel's current image path has changed.
-            if (!IsSameExecutablePath(ReadExecutablePath(identity), owned.ExecutablePath) &&
-                !IsSameExecutablePath(process.MainModule?.FileName, owned.ExecutablePath))
-            {
-                process.Dispose();
-                return null;
-            }
-            // Bind the managed wrapper while the identity handle still pins its PID.
-            // An adopted mount must support Process.WaitForExitAsync. Recovery that
-            // only needs identity can use IsVerifiedRunning with a limited handle.
-            _ = process.SafeHandle;
-            if (!GetExitCodeProcess(identity, out var exitCode) || exitCode != StillActive)
-            {
-                process.Dispose();
-                return null;
-            }
-            return process;
-        }
-        catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or Win32Exception)
-        {
-            process?.Dispose();
-            return null;
-        }
-    }
-
-    internal static bool IsVerifiedRunning(OwnedMount owned)
-    {
-        using var identity = TryOpenVerifiedIdentity(owned);
-        return identity is not null;
-    }
-
-    internal static SafeProcessHandle? TryOpenVerifiedIdentity(OwnedMount owned)
-    {
-        var identity = OpenProcess(QueryLimitedInformation, false, owned.ProcessId);
-        var verified = false;
-        try
-        {
-            verified = IsVerifiedRunning(owned, identity);
-            return verified ? identity : null;
-        }
-        finally { if (!verified) identity.Dispose(); }
-    }
-
-    internal static bool IsVerifiedRunning(OwnedMount owned, SafeProcessHandle identity) =>
-        HasExactCreationTime(owned, identity) &&
-        IsSameExecutablePath(ReadExecutablePath(identity), owned.ExecutablePath) &&
-        GetExitCodeProcess(identity, out var exitCode) && exitCode == StillActive;
-
-    private static bool HasExactCreationTime(OwnedMount owned, SafeProcessHandle identity) =>
-        owned.ProcessId > 0 && !identity.IsClosed && !identity.IsInvalid && GetProcessId(identity) == (uint)owned.ProcessId &&
-        GetProcessTimes(identity, out var startTime, out _, out _, out _) &&
-        DateTime.FromFileTimeUtc(startTime) == owned.StartTimeUtc;
-
-    // Windows may retain an exited PID while anyone still holds a handle. Query
-    // the same process object that was verified before asking rclone to quit.
-    internal static bool HasConfirmedExit(SafeProcessHandle identity) =>
-        !identity.IsClosed && !identity.IsInvalid &&
-        GetExitCodeProcess(identity, out var exitCode) && exitCode != StillActive &&
-        GetProcessTimes(identity, out _, out var exitTime, out _, out _) && exitTime > 0;
-
-    internal static bool IsDefinitelyGone(OwnedMount owned)
-    {
-        using var identity = OpenProcess(QueryLimitedInformation, false, owned.ProcessId);
-        if (identity.IsInvalid)
-        {
-            if (owned.ProcessId <= 0) return false;
-            // Confirm absence independently. Access denial alone never proves exit.
-            try { using var process = Process.GetProcessById(owned.ProcessId); return false; }
-            catch (ArgumentException) { return true; }
-            catch (Win32Exception) { return false; }
-        }
-        if (GetExitCodeProcess(identity, out var exitCode) && exitCode != StillActive) return true;
-        return GetProcessTimes(identity, out var startTime, out _, out _, out _) &&
-            Math.Abs((DateTime.FromFileTimeUtc(startTime) - owned.StartTimeUtc).TotalSeconds) >= 1;
-    }
-
-    private static unsafe string? ReadExecutablePath(SafeProcessHandle identity)
-    {
-        var buffer = new char[32768];
-        var length = (uint)buffer.Length;
-        fixed (char* pointer = buffer)
-            return QueryFullProcessImageNameW(identity, 0, pointer, ref length)
-                ? new string(pointer, 0, (int)length)
-                : null;
-    }
-
-    [LibraryImport("kernel32.dll")]
-    private static partial SafeProcessHandle OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, int processId);
-
-    [LibraryImport("kernel32.dll")]
-    private static partial uint GetProcessId(SafeProcessHandle process);
-
-    [LibraryImport("kernel32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetProcessTimes(SafeProcessHandle process, out long creation, out long exit, out long kernel, out long user);
-
-    [LibraryImport("kernel32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetExitCodeProcess(SafeProcessHandle process, out uint exitCode);
-
-    [LibraryImport("kernel32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static unsafe partial bool QueryFullProcessImageNameW(SafeProcessHandle process, uint flags, char* buffer, ref uint size);
 
     internal async Task<IReadOnlyList<OwnedMount>> LoadForRemoteWipeAsync(CancellationToken cancellationToken)
     {

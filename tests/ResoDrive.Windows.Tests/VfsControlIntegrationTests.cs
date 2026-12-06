@@ -65,7 +65,12 @@ public sealed class VfsControlIntegrationTests
 
             Assert.False(status.NeedsAttention);
             Assert.Equal(cacheMode != "off", status.UsesDiskCache);
-            Assert.Equal(process.Id, await VfsStatusReader.ReadProcessIdAsync(endpoint, "fixture", password, deadline.Token));
+            var control = new PersistedMountControl(process.Id, process.StartTime.ToUniversalTime(), endpoint, "fixture", password);
+            Assert.Null(await VfsStatusReader.VerifyControlProcessAsync(control, deadline.Token));
+            var rejected = await VfsStatusReader.VerifyControlProcessAsync(control with { Password = "wrong-password" }, deadline.Token);
+            Assert.Contains("HTTP 401", rejected, StringComparison.Ordinal);
+            Assert.Contains("different process ID",
+                await VfsStatusReader.VerifyControlProcessAsync(control with { ProcessId = process.Id + 1 }, deadline.Token), StringComparison.Ordinal);
             if (recoverMetadata)
             {
                 using var handler = new System.Net.Http.SocketsHttpHandler { UseProxy = false };

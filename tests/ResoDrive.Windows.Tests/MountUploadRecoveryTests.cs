@@ -424,7 +424,10 @@ public sealed class MountUploadRecoveryTests : IDisposable
         var path = Path.Combine(_paths.Root, "mount-controls", owned.MountId.ToString("N") + ".dpapi");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         await File.WriteAllTextAsync(path, "invalid base64");
-        Assert.Null(await new MountControlStore(_paths).LoadAsync(owned, CancellationToken.None));
+        var store = new MountControlStore(_paths);
+        var (control, issue) = await store.ReadAsync(owned, CancellationToken.None);
+        Assert.Null(control);
+        Assert.Contains("record is malformed", issue, StringComparison.Ordinal);
         Assert.True(File.Exists(path));
     }
 

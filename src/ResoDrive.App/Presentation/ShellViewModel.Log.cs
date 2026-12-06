@@ -46,7 +46,14 @@ public sealed partial class ShellViewModel
             lifecycle is MountLifecycle.Degraded or MountLifecycle.Failed or MountLifecycle.WaitingToRestart || errors || recovery,
             confirmed && lifecycle == MountLifecycle.Mounted && !UploadPresentation.HasPending(status));
         if (transition == AttentionTransition.Recovered) observation.ClearReportedIssues();
-        if (transition == AttentionTransition.Began && !errors && !recovery)
+        var previousProcessIssue = status.PreviousProcessIssue;
+        if (!string.IsNullOrWhiteSpace(previousProcessIssue))
+        {
+            if (observation.PreviousProcessIssue != previousProcessIssue)
+                AddLogEntry($"Previous drive session ({mount.DisplayName})",
+                    $"{previousProcessIssue} ({location})", LogSeverity.Warning);
+        }
+        else if (transition == AttentionTransition.Began && !errors && !recovery)
         {
             var outcome = lifecycle switch
             {
@@ -79,8 +86,9 @@ public sealed partial class ShellViewModel
         }
         if (recovery && !observation.RecoveryReported)
         {
-            AddLogEntry($"Cache recovery ({mount.DisplayName})",
-                $"Cached uploads need attention ({location}). Open Transfers to review them.", severity: LogSeverity.Warning);
+            if (string.IsNullOrWhiteSpace(previousProcessIssue))
+                AddLogEntry($"Cache recovery ({mount.DisplayName})",
+                    $"Cached uploads need attention ({location}). Open Transfers to review them.", severity: LogSeverity.Warning);
             observation.RecoveryReported = true;
         }
         else if (errors && !observation.UploadErrorReported && !recovery)
@@ -89,6 +97,7 @@ public sealed partial class ShellViewModel
                 $"Open Transfers for affected files and retry details ({location}).", severity: LogSeverity.Error);
             observation.UploadErrorReported = true;
         }
+        observation.PreviousProcessIssue = previousProcessIssue;
         observation.Lifecycle = lifecycle;
     }
 
@@ -99,6 +108,7 @@ public sealed partial class ShellViewModel
         internal bool FailureReported { get; set; }
         internal bool RecoveryReported { get; set; }
         internal bool UploadErrorReported { get; set; }
+        internal string? PreviousProcessIssue { get; set; }
         internal void ClearReportedIssues() => FailureReported = RecoveryReported = UploadErrorReported = false;
     }
 

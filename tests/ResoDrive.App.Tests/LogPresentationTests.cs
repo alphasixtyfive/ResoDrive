@@ -6,6 +6,29 @@ namespace ResoDrive.App.Tests;
 public sealed class LogPresentationTests
 {
     [Fact]
+    public void PreviousProcessReasonsAppearInLogAndChangeOnlyWhenTheReasonChanges()
+    {
+        var mount = Mount();
+        var model = new ShellViewModel();
+        var blocked = Status(mount, "Failed") with
+        {
+            UploadRecoveryRequired = true,
+            PreviousProcessIssue = "Windows could not open a handle to monitor the previous process (Windows error 5)."
+        };
+        model.Load(new ManagerSettings { Mounts = [mount] }, [blocked]);
+        model.ApplyStatus([blocked]);
+        var first = Assert.Single(model.Log);
+        Assert.Contains(mount.DisplayName, first.Title, StringComparison.Ordinal);
+        Assert.Contains("Windows error 5", first.Detail, StringComparison.Ordinal);
+
+        var retried = blocked with { PreviousProcessIssue = "The rclone control endpoint rejected the saved credentials. HTTP 401." };
+        model.ApplyStatus([retried]);
+        model.ApplyStatus([retried]);
+        Assert.Equal(2, model.Log.Count);
+        Assert.Contains("HTTP 401", model.Log[0].Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void WaitingForConnectionStaysQuietAndExplicitStopIsRecordedOnce()
     {
         var mount = Mount();

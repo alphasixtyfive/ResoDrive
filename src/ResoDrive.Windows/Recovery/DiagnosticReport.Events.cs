@@ -108,7 +108,7 @@ public static partial class DiagnosticReport
         "host.worker.operation_exception", "host.worker.scheduler_io_failed", "host.worker.drain_timeout",
         "host.worker.wipe_completed", "host.worker.wipe_failed", "host.worker.wipe_registration_failed",
         "host.worker.wipe_requested", "host.worker.wipe_enrollment_failed", "host.worker.runtime_identity_failed",
-        "host.worker.runtime_identity_recovered"
+        "host.worker.runtime_identity_recovered", "mount.previous_process_blocked"
     };
 
     [GeneratedRegex("\\A(?<time>\\d{4}-\\d{2}-\\d{2}T[\\d:.+Z-]+) level=(?<level>INFO|WARN|ERROR|CRITICAL) event=(?<event>[a-z][a-z0-9._-]{0,95})(?: errorId=(?<id>[A-F0-9]{8}))?(?: pid=\\d+ session=[a-f0-9]{32})?(?: detail=\"|$)", RegexOptions.CultureInvariant)]

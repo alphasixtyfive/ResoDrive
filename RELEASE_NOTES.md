@@ -1,11 +1,11 @@
-ResoDrive can recover a drive left behind by a previous session. It verifies the original process and checks for pending uploads before asking that session to close. Other drives stay connected.
+When ResoDrive has trouble verifying a previous drive session, open **Log** or the drive details to see which check failed. The messages distinguish Windows access errors, a changed process identity, and problems connecting to rclone.
 
-ResoDrive also clears an older record with a missing cache location when it can account for the cached files and verify that the affected drive has nothing left to upload.
+Recovery retries a temporary process check. If the previous session closes before acknowledging the shutdown request, ResoDrive checks that it has exited and rechecks the cache before mounting the drive.
 
-When recovery needs your confirmation, choose **Recover and mount** in the prompt. ResoDrive checks the cache and retries the mount for you. Any files it sets aside stay on this PC, and their pending uploads pause.
+When prompted, choose **Recover and mount**. Other drives can stay connected while recovery checks the affected drive. Any cached files it sets aside stay on this PC.
 
 Update from Settings or download the **Setup installer** below. A portable ZIP is also available.
 
-If a cache warning blocks the update in Settings, exit ResoDrive from the tray and choose **Exit anyway** if prompted. Then run the **Setup installer**. The cached files will be available for recovery after installation.
+If Setup is waiting for a previous drive session to close, exit ResoDrive from the tray and open the portable build to recover the drive using the existing settings. Then exit the portable app and run Setup again.
 
 This release is unsigned. Windows App Control may still require your organization’s approval.

@@ -6,7 +6,7 @@ namespace ResoDrive.Windows;
 public sealed partial class RcloneMountCoordinator
 {
     private const string EarlierDriveRecoveryStatus = "A surviving drive belongs to an earlier configuration. Restore that configuration and preserve its cache.";
-    private const string UnverifiedDriveRecoveryStatus = "A surviving drive cannot be verified. Preserve its cache and restart ResoDrive with its original permissions.";
+    private const string UnverifiedDriveRecoveryStatus = "A previous drive session could not be verified. Open Log for details.";
     private const string CacheIdentityChangedStatus = "Pending cache belongs to an earlier drive configuration. Restore that configuration before reconnecting.";
 
     public static async Task<OperationResult> CheckOfflineRecoveryAsync(ApplicationPaths paths, CancellationToken token = default)
@@ -57,8 +57,7 @@ public sealed partial class RcloneMountCoordinator
                 {
                     if (MountOwnershipStore.IsDefinitelyGone(item.Value))
                     {
-                        _unverifiedOwnedWork.TryRemove(item.Key, out _);
-                        await _ownership.RemoveAsync(item.Key, cancellationToken).ConfigureAwait(false);
+                        await RetirePreviousProcessAsync(item.Key, cancellationToken).ConfigureAwait(false);
                         var id = new MountId(item.Key);
                         if (_recovery.Find(id) is null) ClearRecoverySnapshot(id);
                     }
@@ -80,7 +79,7 @@ public sealed partial class RcloneMountCoordinator
                 if (await RecoveryCacheIsCleanAsync(current, cancellationToken).ConfigureAwait(false))
                 {
                     await _recovery.RemoveAsync(id, cancellationToken).ConfigureAwait(false);
-                    ClearRecoverySnapshot(id, current);
+                    ClearRecoverySnapshot(id);
                 }
                 else pendingRecovery = true;
             }
@@ -99,48 +98,45 @@ public sealed partial class RcloneMountCoordinator
             try
             {
                 if (_sessions.ContainsKey(mountId)) continue;
-                if (!definitions.TryGetValue(mountId, out var definition) ||
-                    owned.Source != Source(definition) ||
-                    (_recovery.Find(mountId) is { } journal && !MountRecoveryStore.Matches(journal, definition)) ||
-                    !owned.Target.Equals(Target(definition.Target), StringComparison.OrdinalIgnoreCase) ||
-                    !MountOwnershipStore.IsSameExecutablePath(owned.ExecutablePath, _rclonePath))
+                definitions.TryGetValue(mountId, out var definition);
+                var settingsIssue = PreviousConfigurationIssue(owned, definition, _recovery.Find(mountId));
+                if (definition is null || settingsIssue is not null)
                 {
-                    using var previous = MountOwnershipStore.TryOpenVerified(owned);
-                    if (previous is not null || !MountOwnershipStore.IsDefinitelyGone(owned))
+                    if (MountOwnershipStore.IsDefinitelyGone(owned))
+                        await RetirePreviousProcessAsync(owned.MountId, cancellationToken).ConfigureAwait(false);
+                    else
                     {
                         await _recovery.RecordOrphanAsync(owned, cancellationToken).ConfigureAwait(false);
                         _unverifiedOwnedWork[owned.MountId] = owned;
-                        Publish(new MountSnapshot { MountId = mountId, Lifecycle = MountLifecycle.Failed,
+                        PublishPreviousProcessBlock(owned, new MountSnapshot { MountId = mountId, Lifecycle = MountLifecycle.Failed,
                             UploadStatusStale = true, UploadRecoveryRequired = true,
-                            StatusText = EarlierDriveRecoveryStatus });
+                            StatusText = EarlierDriveRecoveryStatus }, settingsIssue!);
                     }
-                    else
-                        await _ownership.RemoveAsync(owned.MountId, cancellationToken).ConfigureAwait(false);
                     continue;
                 }
-                var process = MountOwnershipStore.TryOpenVerified(owned);
+                var process = MountOwnershipStore.TryOpenVerified(owned, out var identityIssue);
                 if (process is null)
                 {
                     if (!MountOwnershipStore.IsDefinitelyGone(owned))
                     {
                         await _recovery.RecordOrphanAsync(owned, cancellationToken).ConfigureAwait(false);
                         _unverifiedOwnedWork[owned.MountId] = owned;
-                        Publish(Snapshot(definition, MountLifecycle.Failed, UnverifiedDriveRecoveryStatus) with
+                        PublishPreviousProcessBlock(owned, Snapshot(definition, MountLifecycle.Failed, UnverifiedDriveRecoveryStatus) with
                             {
                                 UploadRecoveryRequired = true,
                                 UploadStatusStale = true,
                                 CacheRecoverySuggested = definition.Enabled && _recovery.Find(mountId)?.MetadataPath is not null
-                            });
+                            }, identityIssue!);
                         continue;
                     }
                     // Migrate a pre-journal launch record after a crash as well, so a
                     // manually mounted Never drive can restore its dirty cache.
                     if (_recovery.Find(mountId) is null)
                         await _recovery.RecordAsync(definition, null, cancellationToken).ConfigureAwait(false);
-                    await _ownership.RemoveAsync(owned.MountId, cancellationToken).ConfigureAwait(false);
+                    await RetirePreviousProcessAsync(owned.MountId, cancellationToken).ConfigureAwait(false);
                     continue;
                 }
-                var storedControl = await _controls.LoadAsync(owned, cancellationToken).ConfigureAwait(false);
+                var (storedControl, _) = await _controls.ReadAsync(owned, cancellationToken).ConfigureAwait(false);
                 var control = storedControl is null ? null : new RcloneControl(storedControl.Address, storedControl.User, storedControl.Password);
                 var session = new Session(process, definition, control) { IsRecovered = true };
                 _sessions[mountId] = session;
@@ -151,6 +147,34 @@ public sealed partial class RcloneMountCoordinator
             }
             finally { operationGate.Release(); }
         }
+    }
+
+    private string? PreviousConfigurationIssue(OwnedMount owned, MountDefinition? definition, MountRecoveryEntry? entry)
+    {
+        if (definition is null) return "The drive in the ownership record is missing from the current settings.";
+        if (owned.Source != Source(definition)) return "The configured remote differs from the previous drive's remote.";
+        if (!owned.Target.Equals(Target(definition.Target), StringComparison.OrdinalIgnoreCase))
+            return "The configured mount target differs from the previous drive's target.";
+        if (!MountOwnershipStore.IsSameExecutablePath(owned.ExecutablePath, _rclonePath))
+            return "The configured rclone executable differs from the executable in the ownership record.";
+        return entry is not null && !MountRecoveryStore.Matches(entry, definition)
+            ? "The cache recovery record belongs to an earlier drive configuration." : null;
+    }
+
+    private void PublishPreviousProcessBlock(OwnedMount owned, MountSnapshot snapshot, string issue)
+    {
+        var log = !_snapshots.TryGetValue(snapshot.MountId, out var current) || current.PreviousProcessIssue != issue;
+        Publish(snapshot with { PreviousProcessIssue = issue, FailureRequiresCacheRecovery = true });
+        if (log)
+            _diagnostics.Write("WARN", "mount.previous_process_blocked",
+                $"mountId={owned.MountId:D} previousPid={owned.ProcessId} {issue}");
+    }
+
+    private async Task RetirePreviousProcessAsync(Guid mountId, CancellationToken token)
+    {
+        await _ownership.RemoveAsync(mountId, token).ConfigureAwait(false);
+        _unverifiedOwnedWork.TryRemove(mountId, out _);
+        _controls.Remove(mountId);
     }
 
     private async Task ResumePendingCacheRecoveryAsync(Dictionary<MountId, MountDefinition> definitions,
@@ -176,7 +200,7 @@ public sealed partial class RcloneMountCoordinator
                 if (await RecoveryCacheIsCleanAsync(current, token).ConfigureAwait(false))
                 {
                     await _recovery.RemoveAsync(id, token).ConfigureAwait(false);
-                    ClearRecoverySnapshot(id, current);
+                    ClearRecoverySnapshot(id);
                     continue;
                 }
                 if (_pausedRecovery.ContainsKey(id)) continue;
@@ -188,6 +212,7 @@ public sealed partial class RcloneMountCoordinator
                         MountId = id, Lifecycle = MountLifecycle.Failed,
                         UploadRecoveryRequired = true, UploadStatusStale = true,
                         CacheRecoverySuggested = definitions.TryGetValue(id, out var blocked) && blocked.Enabled,
+                        FailureRequiresCacheRecovery = true,
                         StatusText = PendingCacheStatus(current)
                     });
             }
@@ -272,15 +297,14 @@ public sealed partial class RcloneMountCoordinator
     private static string PendingCacheStatus(MountRecoveryEntry entry) =>
         $"Pending cache for {entry.DisplayName}. Restore and enable the original drive configuration to finish its uploads.";
 
-    private void ClearRecoverySnapshot(MountId id, MountRecoveryEntry? recovered = null)
+    private void ClearRecoverySnapshot(MountId id)
     {
         if (_unverifiedOwnedWork.ContainsKey(id.Value) || _sessions.ContainsKey(id)) return;
         if (_definitions.TryGetValue(id, out var definition))
         {
             var waiting = _waitingConnections.TryGetValue(id, out var wait) && ConnectionRequestIsCurrent(id, wait.Generation);
-            var failure = _snapshots.TryGetValue(id, out var previous) && previous.Lifecycle == MountLifecycle.Failed &&
-                previous.StatusText is not (EarlierDriveRecoveryStatus or UnverifiedDriveRecoveryStatus or CacheIdentityChangedStatus) &&
-                (recovered is null || previous.StatusText != PendingCacheStatus(recovered)) ? previous.StatusText : null;
+            var failure = _snapshots.TryGetValue(id, out var previous) &&
+                previous is { Lifecycle: MountLifecycle.Failed, FailureRequiresCacheRecovery: false } ? previous.StatusText : null;
             var lifecycle = failure is not null ? MountLifecycle.Failed : waiting ? MountLifecycle.WaitingForConnection : MountLifecycle.Stopped;
             Publish(Snapshot(definition, lifecycle, failure ?? (waiting ? "Waiting for connection" : "Not mounted")) with
                 { UploadsQueued = 0, UploadsInProgress = 0, UploadsDirty = 0, UploadErrors = 0, UploadObservedAt = DateTimeOffset.UtcNow });

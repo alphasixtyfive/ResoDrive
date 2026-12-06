@@ -22,6 +22,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
     private readonly MountOwnershipStore _ownership;
     private readonly MountRecoveryStore _recovery;
     private readonly MountControlStore _controls;
+    private readonly ProcessDiagnosticLog _diagnostics;
     private readonly FileSystemWatcher _cacheWatcher;
     private readonly ConcurrentDictionary<Guid, OwnedMount> _unverifiedOwnedWork = new();
     private readonly ConcurrentDictionary<MountId, MountDefinition> _definitions = new();
@@ -58,6 +59,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
         _ownership = new(paths);
         _recovery = new(paths);
         _controls = new(paths);
+        _diagnostics = new(paths, "host");
         _cacheWatcher = new FileSystemWatcher(paths.Cache)
         {
             IncludeSubdirectories = true,
@@ -199,7 +201,8 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
                     ? pending with
                     {
                         CacheRecoverySuggested = current.CacheRecoverySuggested,
-                        UploadRecoveryRequired = current.UploadRecoveryRequired
+                        UploadRecoveryRequired = current.UploadRecoveryRequired,
+                        PreviousProcessIssue = current.PreviousProcessIssue
                     }
                     : current);
         }
@@ -1024,14 +1027,17 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
     private OperationResult Fail(MountDefinition definition, string code, string message)
     {
         message = RcloneErrorMessage.Clean(message, "The drive could not be mounted.");
+        var hasRecovery = _recovery.Find(definition.Id) is not null;
+        var recoveryFailure = code == "mount.cache_identity_changed";
         Publish(new MountSnapshot
         {
             MountId = definition.Id,
             Lifecycle = MountLifecycle.Failed,
             StatusText = message,
-            UploadRecoveryRequired = _recovery.Find(definition.Id) is not null,
-            UploadStatusStale = _recovery.Find(definition.Id) is not null,
-            CacheRecoverySuggested = definition.Enabled && code == "mount.cache_identity_changed"
+            UploadRecoveryRequired = hasRecovery,
+            UploadStatusStale = hasRecovery,
+            CacheRecoverySuggested = definition.Enabled && recoveryFailure,
+            FailureRequiresCacheRecovery = recoveryFailure
         });
         return Result.Failure(code, message);
     }

@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Security.Cryptography;
 using System.Text.Json;
 using ResoDrive.Core.Domain;
 using ResoDrive.Core.Validation;
@@ -127,21 +129,37 @@ internal sealed class MountControlStore(ApplicationPaths paths)
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
-    public async Task<PersistedMountControl?> LoadAsync(OwnedMount mount, CancellationToken token)
+    public async Task<(PersistedMountControl? Control, string? Issue)> ReadAsync(OwnedMount mount, CancellationToken token)
     {
         try
         {
-            var json = await new DpapiSecretStore(paths).LoadProtectedFileAsync(FilePath(mount.MountId), token).ConfigureAwait(false);
+            var path = FilePath(mount.MountId);
+            token.ThrowIfCancellationRequested();
+            // File.Exists suppresses access errors, which would incorrectly
+            // report missing credentials when Windows denied the read.
+            _ = File.GetAttributes(path);
+            var json = await new DpapiSecretStore(paths).LoadProtectedFileAsync(path, token).ConfigureAwait(false);
             var value = JsonSerializer.Deserialize<PersistedMountControl>(json, Options);
-            if (value is null || value.ProcessId != mount.ProcessId || value.StartTimeUtc != mount.StartTimeUtc ||
-                string.IsNullOrWhiteSpace(value.User) || string.IsNullOrWhiteSpace(value.Password) ||
-                !Uri.TryCreate("http://" + value.Address + "/", UriKind.Absolute, out var endpoint) ||
-                endpoint.Host != "127.0.0.1" || endpoint.UserInfo.Length != 0 || endpoint.AbsolutePath != "/")
-                return null;
-            return value;
+            if (value is null || string.IsNullOrWhiteSpace(value.User) || string.IsNullOrWhiteSpace(value.Password))
+                return (null, "The saved rclone control record is incomplete.");
+            if (value.ProcessId != mount.ProcessId || value.StartTimeUtc != mount.StartTimeUtc)
+                return (null, "The saved rclone control record belongs to a different process.");
+            if (!VfsStatusReader.TryControlEndpoint(value.Address, out _))
+                return (null, "The saved rclone control address is invalid.");
+            return (value, null);
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or FormatException or InvalidOperationException or System.Security.Cryptography.CryptographicException or System.ComponentModel.Win32Exception)
-        { return null; }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        { return (null, "There is no saved rclone control record for this drive."); }
+        catch (UnauthorizedAccessException)
+        { return (null, "Windows denied access to the saved rclone control record."); }
+        catch (Win32Exception exception)
+        { return (null, MountOwnershipStore.WindowsFailure("decrypt the saved rclone control record", exception.NativeErrorCode)); }
+        catch (CryptographicException)
+        { return (null, "The saved rclone control record could not be decrypted or contains invalid protected data."); }
+        catch (Exception exception) when (exception is JsonException or FormatException)
+        { return (null, "The saved rclone control record is malformed."); }
+        catch (Exception exception) when (exception is IOException or InvalidOperationException)
+        { return (null, "The saved rclone control record could not be read."); }
     }
     public void Remove(Guid id)
     {

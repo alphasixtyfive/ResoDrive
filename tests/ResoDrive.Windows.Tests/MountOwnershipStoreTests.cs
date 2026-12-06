@@ -55,7 +55,8 @@ public sealed class MountOwnershipStoreTests
     {
         using var process = System.Diagnostics.Process.GetCurrentProcess();
         var owned = new OwnedMount(Guid.NewGuid(), process.Id, process.StartTime.ToUniversalTime(), "missing-rclone.exe", "remote:", "R:");
-        Assert.Null(MountOwnershipStore.TryOpenVerified(owned));
+        Assert.Null(MountOwnershipStore.TryOpenVerified(owned, out var issue));
+        Assert.Contains("image path differs", issue, StringComparison.Ordinal);
         Assert.False(MountOwnershipStore.IsDefinitelyGone(owned));
         Assert.True(MountOwnershipStore.IsDefinitelyGone(owned with { StartTimeUtc = owned.StartTimeUtc.AddMinutes(-1) }));
     }

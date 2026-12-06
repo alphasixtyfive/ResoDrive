@@ -184,7 +184,8 @@ public sealed class MountRow : NotifyBase
                         : "Unknown mount state";
         var nextErrorDetail = status?.CacheMetadataInvalid == true
             ? "ResoDrive could not read part of this drive's cache. Back up and recheck compares the cached file with the server before asking rclone to refresh it. Files that differ are preserved for manual recovery."
-            : nextLifecycle == MountLifecycle.Failed || status?.CacheRecoverySuggested == true ? detail : string.Empty;
+            : nextLifecycle == MountLifecycle.Failed || status?.CacheRecoverySuggested == true
+                ? status?.PreviousProcessIssue ?? detail : string.Empty;
         if (!uploadChanged && hadStatus == _hasStatus && hostWasUnavailable == _hostUnavailable &&
             previousLifecycle == nextLifecycle && _status == nextStatus &&
             _errorDetail == nextErrorDetail)

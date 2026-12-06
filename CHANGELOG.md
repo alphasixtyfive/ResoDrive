@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.59] (6 December 2026)
+
+* Show the reason a previous drive session could not be verified in the Log and drive details.
+* Retry temporary process checks and confirm exit even when rclone closes its connection before answering the shutdown request.
+* Keep drive recovery state independent of the status messages shown in the app.
+
 ## [0.3.58] (5 December 2026)
 
 * Let a verified previous drive session finish closing before checking its cache again and mounting the drive.

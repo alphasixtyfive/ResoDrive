@@ -67,6 +67,13 @@ channel. It requests a graceful exit only after verifying the original cache
 location and finding no pending uploads. It waits for the process to exit and
 checks the cache again before retrying the mount.
 
+If checking the previous process fails, the drive details and **Log** show
+the failed check. Windows error numbers, changed process identities, saved
+control record problems, and rejected rclone requests have distinct messages.
+Repeated status refreshes show each reason once. ResoDrive retries a temporary
+process ID request once. It sends one shutdown request and verifies exit before
+retrying the mount, even if the response to the shutdown request is lost.
+
 If a process may still use the cache, or the cache overlaps another drive's files,
 recovery keeps the files in place. Drives that use independent cache folders and
 targets can still mount.

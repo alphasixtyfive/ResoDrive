@@ -70,7 +70,7 @@ public sealed partial class RcloneMountCoordinator
                 _restartAttempts.TryRemove(id, out _);
                 _pausedRecovery.TryRemove(id, out _);
                 RetireConnectionWait(id);
-                ClearRecoverySnapshot(id, entry);
+                ClearRecoverySnapshot(id);
                 return Result.Success();
             }
             finally { _launchGate.Release(); }

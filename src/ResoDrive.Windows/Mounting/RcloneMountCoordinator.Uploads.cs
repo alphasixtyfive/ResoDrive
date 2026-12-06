@@ -141,6 +141,10 @@ public sealed partial class RcloneMountCoordinator
     {
         lock (session.StatusGate)
         {
+            if (snapshot.Lifecycle == MountLifecycle.Degraded && session.IsRecovered &&
+                _snapshots.TryGetValue(snapshot.MountId, out var previous))
+                snapshot = snapshot with { PreviousProcessIssue = previous.PreviousProcessIssue };
+
             if (observation.Generation != Volatile.Read(ref session.CacheGeneration))
             {
                 observation = observation.DuringCacheChange();

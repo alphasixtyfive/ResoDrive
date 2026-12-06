@@ -21,6 +21,8 @@ public sealed record MountSnapshot
     public bool CacheMetadataInvalid { get; init; }
     public bool CacheArchiveAvailable { get; init; }
     public bool CacheRecoverySuggested { get; init; }
+    public bool FailureRequiresCacheRecovery { get; init; }
+    public string? PreviousProcessIssue { get; init; }
     public long? UploadsDirty { get; init; }
     public long? UploadErrors { get; init; }
     public long? UploadBytesRemaining { get; init; }

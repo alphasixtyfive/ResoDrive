@@ -36,12 +36,19 @@ public sealed partial class InstallerProcessInspectionTests
                 Assert.True(modules.IsInvalid);
                 Assert.Equal(5, Marshal.GetLastPInvokeError());
 
-                Assert.Equal(canVerify, MountOwnershipStore.IsVerifiedRunning(owned));
-                Assert.False(MountOwnershipStore.IsVerifiedRunning(owned with { ExecutablePath = owned.ExecutablePath + ".old" }));
+                using var processIdentity = MountOwnershipStore.TryOpenVerifiedIdentity(owned, out var issue);
+                Assert.Equal(canVerify, processIdentity is not null);
+                if (canVerify) Assert.Null(issue);
+                else Assert.Contains("identity checks (Windows error 5)", issue, StringComparison.Ordinal);
+                Assert.Null(MountOwnershipStore.TryOpenVerifiedIdentity(owned with { ExecutablePath = owned.ExecutablePath + ".old" }, out var imageIssue));
+                if (canVerify) Assert.Contains("image path differs", imageIssue, StringComparison.Ordinal);
                 var uncertainStart = owned with { StartTimeUtc = owned.StartTimeUtc.AddTicks(-1) };
-                Assert.False(MountOwnershipStore.IsVerifiedRunning(uncertainStart));
+                Assert.Null(MountOwnershipStore.TryOpenVerifiedIdentity(uncertainStart, out var timeIssue));
+                if (canVerify) Assert.Contains("creation time differs", timeIssue, StringComparison.Ordinal);
                 Assert.False(MountOwnershipStore.IsDefinitelyGone(uncertainStart));
-                Assert.Null(MountOwnershipStore.TryOpenVerified(owned));
+                Assert.Null(MountOwnershipStore.TryOpenVerified(owned, out var monitorIssue));
+                Assert.Contains(canVerify ? "monitor the previous process (Windows error 5)" : "identity checks (Windows error 5)",
+                    monitorIssue, StringComparison.Ordinal);
                 Assert.False(MountOwnershipStore.IsDefinitelyGone(owned));
                 Assert.Equal(canVerify, MountOwnershipStore.IsDefinitelyGone(owned with { StartTimeUtc = owned.StartTimeUtc.AddMinutes(-1) }));
             });
@@ -74,13 +81,14 @@ public sealed partial class InstallerProcessInspectionTests
         using var identity = WindowsIdentity.GetCurrent();
         SetProcessAccess(rclone, identity.User!.Value, 0x1000);
         using var reader = CreateReaderWithoutDebugPrivilege();
-        using var retained = WindowsIdentity.RunImpersonated(reader, () => MountOwnershipStore.TryOpenVerifiedIdentity(owned));
+        using var retained = WindowsIdentity.RunImpersonated(reader, () => MountOwnershipStore.TryOpenVerifiedIdentity(owned, out _));
         try
         {
             Assert.NotNull(retained);
-            Assert.True(MountOwnershipStore.IsVerifiedRunning(owned, retained));
-            Assert.False(MountOwnershipStore.IsVerifiedRunning(owned with { ProcessId = Environment.ProcessId }, retained));
-            Assert.False(MountOwnershipStore.HasConfirmedExit(retained));
+            Assert.Null(MountOwnershipStore.CheckVerifiedIdentity(owned, retained));
+            Assert.Contains("process ID differs", MountOwnershipStore.CheckVerifiedIdentity(owned with { ProcessId = Environment.ProcessId }, retained),
+                StringComparison.Ordinal);
+            Assert.False(MountOwnershipStore.HasConfirmedExit(retained, out _));
             WindowsIdentity.RunImpersonated(reader, () =>
             {
                 using var wait = OpenProcess(0x100000, false, rclone.Id);
@@ -92,9 +100,9 @@ public sealed partial class InstallerProcessInspectionTests
             SetProcessAccess(rclone, identity.User.Value, 0x20000);
             WindowsIdentity.RunImpersonated(reader, () =>
             {
-                Assert.Null(MountOwnershipStore.TryOpenVerifiedIdentity(owned));
-                Assert.True(MountOwnershipStore.IsVerifiedRunning(owned, retained));
-                Assert.False(MountOwnershipStore.HasConfirmedExit(retained));
+                Assert.Null(MountOwnershipStore.TryOpenVerifiedIdentity(owned, out _));
+                Assert.Null(MountOwnershipStore.CheckVerifiedIdentity(owned, retained));
+                Assert.False(MountOwnershipStore.HasConfirmedExit(retained, out _));
             });
         }
         finally
@@ -107,8 +115,8 @@ public sealed partial class InstallerProcessInspectionTests
         {
             using var reopened = OpenProcess(0x1000, false, rclone.Id);
             Assert.True(reopened.IsInvalid);
-            Assert.False(MountOwnershipStore.IsVerifiedRunning(owned, retained));
-            Assert.True(MountOwnershipStore.HasConfirmedExit(retained));
+            Assert.NotNull(MountOwnershipStore.CheckVerifiedIdentity(owned, retained));
+            Assert.True(MountOwnershipStore.HasConfirmedExit(retained, out _));
         });
     }
 

@@ -40,9 +40,10 @@ public sealed class RcloneLiveUpdateTests
             Assert.Equal(!rejectInstalled, result.Succeeded);
             Assert.False(process.HasExited);
             Assert.Equal(cacheHash, Hash(cached));
-            using (var verified = MountOwnershipStore.TryOpenVerified(owned))
+            using (var verified = MountOwnershipStore.TryOpenVerified(owned, out var issue))
             {
                 Assert.NotNull(verified);
+                Assert.Null(issue);
                 Assert.Equal(process.Id, verified.Id);
             }
             Assert.Equal(Hash(rejectInstalled ? oldImage : newImage), Hash(paths.RcloneExecutable));

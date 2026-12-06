@@ -149,7 +149,14 @@ public sealed class MountCacheArchiveTests : IDisposable
                 "remote:", "R:"), CancellationToken.None);
         await using var coordinator = Coordinator();
         Assert.True((await coordinator.ReconcileAsync([definition])).Succeeded);
-        Assert.True(Assert.Single(coordinator.GetSnapshots()).CacheRecoverySuggested);
+        var blocked = Assert.Single(coordinator.GetSnapshots());
+        Assert.True(blocked.CacheRecoverySuggested);
+        Assert.Contains("image path differs", HostProtocol.ToStatus(blocked).PreviousProcessIssue, StringComparison.Ordinal);
+        Assert.True((await coordinator.ReconcileAsync([definition])).Succeeded);
+        var hostLog = await File.ReadAllLinesAsync(Path.Combine(_paths.Logs, "resodrive-host.log"));
+        var diagnostic = Assert.Single(hostLog, line => line.Contains("event=mount.previous_process_blocked", StringComparison.Ordinal));
+        Assert.Contains("image path differs", diagnostic, StringComparison.Ordinal);
+        Assert.DoesNotContain(_paths.Root, diagnostic, StringComparison.OrdinalIgnoreCase);
 
         coordinator.MarkPending(definition.Id, stopping: false);
         var recovery = await coordinator.RecoverCacheAndMountAsync(definition.Id);
@@ -157,6 +164,7 @@ public sealed class MountCacheArchiveTests : IDisposable
         coordinator.ReportOperationFailure(definition.Id, recovery.Error!.Message);
 
         Assert.True(Assert.Single(coordinator.GetSnapshots()).CacheRecoverySuggested);
+        Assert.Equal(recovery.Error.Message, Assert.Single(coordinator.GetSnapshots()).PreviousProcessIssue);
         Assert.False(process.HasExited);
         Assert.Equal(Metadata, PrivateField<MountRecoveryStore>(coordinator, "_recovery").Find(definition.Id)?.MetadataPath);
     }

@@ -21,10 +21,12 @@ public sealed class CacheMetadataRecoveryService(ApplicationPaths paths, Account
             using var ownership = new MountOwnershipStore(paths);
             var owned = (await ownership.LoadAsync(token).ConfigureAwait(false)).SingleOrDefault(item => item.MountId == mountId);
             if (owned is null) return new(false, null, "Reconnect the original drive before recovering its cache.");
-            using var process = MountOwnershipStore.TryOpenVerified(owned);
-            var control = await new MountControlStore(paths).LoadAsync(owned, token).ConfigureAwait(false);
-            if (process is null || control is null || !MountOwnershipStore.IsSameExecutablePath(owned.ExecutablePath, paths.RcloneExecutable))
-                return new(false, null, "The drive process could not be verified. Its cache was left unchanged.");
+            if (!MountOwnershipStore.IsSameExecutablePath(owned.ExecutablePath, paths.RcloneExecutable))
+                return new(false, null, "The configured rclone executable differs from the executable in the ownership record.");
+            using var process = MountOwnershipStore.TryOpenVerified(owned, out var identityIssue);
+            if (process is null) return new(false, null, identityIssue!);
+            var (control, controlIssue) = await new MountControlStore(paths).ReadAsync(owned, token).ConfigureAwait(false);
+            if (control is null) return new(false, null, controlIssue!);
             var observation = await VfsStatusReader.ObserveAsync(control.Address, control.User, control.Password, paths.Cache, token).ConfigureAwait(false);
             if (observation.MetadataError is not { } issue)
                 return new(false, null, observation.Status is null
