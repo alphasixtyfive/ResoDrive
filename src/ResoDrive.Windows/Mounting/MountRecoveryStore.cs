@@ -7,7 +7,7 @@ using ResoDrive.Core.Validation;
 namespace ResoDrive.Windows;
 
 internal sealed record MountRecoveryEntry(Guid MountId, string Source, string[] Arguments, string DisplayName, string? MetadataPath,
-    string? ConfigFingerprint = null, bool ArgumentsKnown = true, string? CredentialScope = null);
+    string? ConfigFingerprint = null, bool ArgumentsKnown = true, string? CredentialScope = null, MountStorageScope? StorageScope = null);
 
 /// <summary>A launch intent remains until a verified clean disconnect. A crash
 /// before the next health poll therefore cannot erase recovery information.</summary>
@@ -36,7 +36,7 @@ internal sealed class MountRecoveryStore : IDisposable
         lock (_entries) return _entries.GetValueOrDefault(id.Value);
     }
     public async Task RecordAsync(MountDefinition definition, string? metadataPath, CancellationToken token,
-        string? configFingerprint = null, string? credentialScope = null)
+        string? configFingerprint = null, string? credentialScope = null, MountStorageScope? storageScope = null)
     {
         var previousEntry = Find(definition.Id);
         if (previousEntry is not null && Matches(previousEntry, definition))
@@ -45,14 +45,16 @@ internal sealed class MountRecoveryStore : IDisposable
             {
                 configFingerprint = previousEntry.ConfigFingerprint;
                 credentialScope = previousEntry.CredentialScope;
+                storageScope = previousEntry.StorageScope;
             }
             metadataPath ??= previousEntry.MetadataPath;
             if (previousEntry.MetadataPath == metadataPath && previousEntry.DisplayName == definition.DisplayName &&
-                previousEntry.ConfigFingerprint == configFingerprint && previousEntry.CredentialScope == credentialScope)
+                previousEntry.ConfigFingerprint == configFingerprint && previousEntry.CredentialScope == credentialScope &&
+                previousEntry.StorageScope == storageScope)
                 return;
         }
         var entry = new MountRecoveryEntry(definition.Id.Value, Source(definition), definition.Arguments.ToArray(),
-            definition.DisplayName, metadataPath, configFingerprint, CredentialScope: credentialScope);
+            definition.DisplayName, metadataPath, configFingerprint, CredentialScope: credentialScope, StorageScope: storageScope);
         await UpdateAsync(entry, definition.Id.Value, token).ConfigureAwait(false);
     }
     public Task RemoveAsync(MountId id, CancellationToken token) => UpdateAsync(null, id.Value, token);
@@ -145,7 +147,8 @@ internal sealed class MountRecoveryStore : IDisposable
                 if (stream.Length > 1024 * 1024) throw new IOException("Upload recovery records exceed the inspection limit.");
                 var entries = JsonSerializer.Deserialize<MountRecoveryEntry[]>(stream, Options) ?? throw new JsonException();
                 if (entries.Any(x => x is null || x.MountId == Guid.Empty || string.IsNullOrWhiteSpace(x.Source) ||
-                    x.Arguments is null || x.DisplayName is null) || entries.Select(x => x.MountId).Distinct().Count() != entries.Length)
+                    x.Arguments is null || x.DisplayName is null || x.StorageScope is { IsValid: false }) ||
+                    entries.Select(x => x.MountId).Distinct().Count() != entries.Length)
                     throw new JsonException("Invalid upload recovery records.");
                 recoveredFromBackup = candidate != path;
                 return entries;

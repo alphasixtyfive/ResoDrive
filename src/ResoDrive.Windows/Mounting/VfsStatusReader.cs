@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Net;
@@ -11,13 +12,19 @@ using System.Text.Json;
 namespace ResoDrive.Windows;
 
 internal sealed record VfsStatusObservation(VfsTransferStatus? Status, CacheMetadataException? MetadataError = null,
-    string? Issue = null, DirtyCacheStatus? Metadata = null);
+    string? Issue = null, bool Checking = false, long? CacheScanTimestamp = null);
+
+internal readonly record struct CacheInspectionKey(string MetadataPath, long EngineFiles, long Generation, long? WatcherEpoch);
 
 internal static class VfsStatusReader
 {
+    private static readonly TimeSpan ControlTimeout = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan InspectionReplyWait = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan StandaloneInspectionTimeout = TimeSpan.FromSeconds(12);
+
     // Never send control credentials through a proxy or follow a redirect.
     internal static HttpClient CreateClient(int processId) =>
-        new(RcloneLoopbackTransport.CreateHandler(processId)) { Timeout = TimeSpan.FromSeconds(3) };
+        new(RcloneLoopbackTransport.CreateHandler(processId)) { Timeout = ControlTimeout };
 
     internal static async Task<VfsTransferStatus?> ReadAsync(string address, string user, string password,
         string managedCacheRoot, int processId, CancellationToken cancellationToken)
@@ -27,33 +34,65 @@ internal static class VfsStatusReader
         string managedCacheRoot, int processId, CancellationToken cancellationToken)
     {
         using var client = CreateClient(processId);
-        return await ObserveAsync(address, user, password, managedCacheRoot, client, previousMetadata: null,
-            cancellationToken).ConfigureAwait(false);
+        return await ObserveAsync(address, user, password, managedCacheRoot, client, inspection: null,
+            generation: 0, watcherEpoch: null, cancellationToken).ConfigureAwait(false);
     }
 
     internal static async Task<VfsStatusObservation> ObserveAsync(string address, string user, string password,
-        string managedCacheRoot, HttpClient client, DirtyCacheStatus? previousMetadata, CancellationToken cancellationToken)
+        string managedCacheRoot, HttpClient client, CacheInspection<CacheInspectionKey, DirtyCacheStatus>? inspection,
+        long generation, long? watcherEpoch, CancellationToken cancellationToken, string? verifiedMetadataPath = null)
     {
         var uri = ControlEndpoint(address);
         try
         {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(3));
-            var statisticsTask = ReadControlReplyAsync(client, uri, "vfs/stats", user, password, timeout.Token);
-            var queueTask = ReadControlReplyAsync(client, uri, "vfs/queue", user, password, timeout.Token);
-            var coreTask = ReadControlReplyAsync(client, uri, "core/stats", user, password, timeout.Token);
-            await Task.WhenAll(statisticsTask, queueTask, coreTask).ConfigureAwait(false);
-            if (statisticsTask.Result.Body is not { } statistics)
-                return new(null, Issue: "rclone could not supply cache statistics. " + statisticsTask.Result.Issue);
-            var queue = queueTask.Result.Body;
-            if (queue is null && !queueTask.Result.Oversized)
-                return new(null, Issue: "rclone could not supply the upload queue. " + queueTask.Result.Issue);
-            var core = coreTask.Result.Body;
-            if (core is null && !coreTask.Result.Oversized)
-                return new(null, Issue: "rclone could not supply transfer statistics. " + coreTask.Result.Issue);
-            var dirty = await Task.Run(() => DirtyCacheReader.ReadFromStatistics(statistics, managedCacheRoot, previousMetadata, timeout.Token), timeout.Token)
-                .ConfigureAwait(false);
-            return new(VfsTransferStatus.ParseComplete(statistics, queue, core, dirty), Metadata: dirty);
+            var replies = await ReadTransferRepliesAsync(client, uri, user, password, cancellationToken).ConfigureAwait(false);
+            if (replies.Issue is { } initialIssue) return new(null, Issue: initialIssue);
+            var scope = DirtyCacheReader.GetStatisticsScope(replies.Statistics!, managedCacheRoot);
+            if (verifiedMetadataPath is not null)
+            {
+                // The previous-process caller holds an independent, watched
+                // metadata and data inspection and revalidates it before quit.
+                return string.Equals(verifiedMetadataPath, scope.MetadataPath, StringComparison.OrdinalIgnoreCase)
+                    ? new(replies.Parse(new(scope.MetadataPath, [])))
+                    : new(null, Issue: "The previous drive reports a different cache location from its recovery record.");
+            }
+            if (scope.MetadataPath is not { } path) return new(replies.Parse(DirtyCacheStatus.Empty));
+
+            DirtyCacheStatus Inspect(CancellationToken token) => DirtyCacheReader.ReadScope(path, scope.EngineFiles,
+                managedCacheRoot, token);
+            DirtyCacheStatus dirty;
+            DateTimeOffset observedAt;
+            long timestamp;
+            if (inspection is null)
+            {
+                using var diskTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                diskTimeout.CancelAfter(StandaloneInspectionTimeout);
+                dirty = await Task.Run(() => Inspect(diskTimeout.Token), diskTimeout.Token).ConfigureAwait(false);
+                observedAt = DateTimeOffset.UtcNow;
+                timestamp = Stopwatch.GetTimestamp();
+            }
+            else
+            {
+                var scan = inspection.GetOrStart(new(path, scope.EngineFiles, generation, watcherEpoch), Inspect);
+                if (scan is null) return replies.Checking(path);
+                try
+                {
+                    var completed = await scan.WaitAsync(InspectionReplyWait, cancellationToken).ConfigureAwait(false);
+                    dirty = completed.Value;
+                    observedAt = completed.ObservedAt;
+                    timestamp = completed.Timestamp;
+                }
+                catch (TimeoutException) { return replies.Checking(path); }
+                finally { inspection.ReleaseFailure(scan); }
+            }
+            // The metadata task time is independent of RC. Read a current engine
+            // sample after the scan, and never apply a result to a different scope.
+            replies = await ReadTransferRepliesAsync(client, uri, user, password, cancellationToken).ConfigureAwait(false);
+            if (replies.Issue is { } finalIssue) return new(null, Issue: finalIssue);
+            var currentScope = DirtyCacheReader.GetStatisticsScope(replies.Statistics!, managedCacheRoot);
+            return scope == currentScope && CacheInspectionResult<DirtyCacheStatus>.IsTimestampFresh(timestamp)
+                ? new(replies.Parse(dirty) with { ObservedAt = observedAt }, CacheScanTimestamp: timestamp)
+                : replies.Checking(currentScope.MetadataPath);
         }
         catch (CacheMetadataException exception) { return new(null, exception); }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -69,6 +108,36 @@ internal static class VfsStatusReader
         {
             return new(null, Issue: "The rclone cache status could not be read.");
         }
+    }
+
+    private sealed record TransferReplies(string? Statistics, string? Queue, string? Core, string? Issue = null)
+    {
+        internal VfsTransferStatus Parse(DirtyCacheStatus dirty) => VfsTransferStatus.ParseComplete(Statistics!, Queue, Core, dirty);
+        internal VfsStatusObservation Checking(string? metadataPath)
+        {
+            var status = Parse(new(metadataPath, []));
+            return new(status with { VerificationIncomplete = true }, Checking: !status.VerificationIncomplete);
+        }
+    }
+
+    private static async Task<TransferReplies> ReadTransferRepliesAsync(HttpClient client, Uri uri, string user, string password,
+        CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(ControlTimeout);
+        var statisticsTask = ReadControlReplyAsync(client, uri, "vfs/stats", user, password, timeout.Token);
+        var queueTask = ReadControlReplyAsync(client, uri, "vfs/queue", user, password, timeout.Token);
+        var coreTask = ReadControlReplyAsync(client, uri, "core/stats", user, password, timeout.Token);
+        await Task.WhenAll(statisticsTask, queueTask, coreTask).ConfigureAwait(false);
+        if (statisticsTask.Result.Body is not { } statistics)
+            return new(null, null, null, "rclone could not supply cache statistics. " + statisticsTask.Result.Issue);
+        var queue = queueTask.Result.Body;
+        if (queue is null && !queueTask.Result.Oversized)
+            return new(statistics, null, null, "rclone could not supply the upload queue. " + queueTask.Result.Issue);
+        var core = coreTask.Result.Body;
+        if (core is null && !coreTask.Result.Oversized)
+            return new(statistics, queue, null, "rclone could not supply transfer statistics. " + coreTask.Result.Issue);
+        return new(statistics, queue, core);
     }
 
     internal static async Task<string?> VerifyControlProcessAsync(PersistedMountControl control, CancellationToken cancellationToken)

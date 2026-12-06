@@ -32,6 +32,28 @@ public sealed class InstallationPreparationTests
         Assert.Equal(["shutdown", "windows:123", "wait:123", "verify"], runtime.Calls);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ActiveCacheCheckWaitsForTheFinalShutdownVerdict(bool clean)
+    {
+        var response = clean ? new HostResponse(true, HostProcessId: 123)
+            : new HostResponse(false, "mount.uploads_pending", "Uploads are still pending.");
+        var runtime = new FakeRuntime(new(false, "mount.cache_checking"), response);
+        var preparation = new InstallationPreparationService(runtime);
+
+        if (clean)
+        {
+            await preparation.PrepareAsync(@"C:\Program Files\rdrive");
+            Assert.Equal(["shutdown", "shutdown", "windows:123", "wait:123", "verify"], runtime.Calls);
+        }
+        else
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => preparation.PrepareAsync(@"C:\Program Files\rdrive"));
+            Assert.Equal(["shutdown", "shutdown"], runtime.Calls);
+        }
+    }
+
     [Fact]
     public async Task MissingHostClosesOnlyVerifiedOrphanedUi()
     {
@@ -75,15 +97,17 @@ public sealed class InstallationPreparationTests
         Assert.Equal(["shutdown"], runtime.Calls);
     }
 
-    private sealed class FakeRuntime(HostResponse response) : IInstallationPreparationRuntime
+    private sealed class FakeRuntime(HostResponse firstResponse, params HostResponse[] remaining) : IInstallationPreparationRuntime
     {
+        private readonly Queue<HostResponse> _responses = new(remaining.Prepend(firstResponse));
+
         public List<string> Calls { get; } = [];
         public IOException? OrphanFailure { get; init; }
         public IOException? OtherAccountFailure { get; init; }
         public Task<HostResponse> ShutdownAsync(string directory, CancellationToken token)
         {
             Calls.Add("shutdown");
-            return Task.FromResult(response);
+            return Task.FromResult(_responses.Count > 1 ? _responses.Dequeue() : _responses.Peek());
         }
         public Task StopWindowsAsync(string directory, int? hostProcessId, CancellationToken token)
         {

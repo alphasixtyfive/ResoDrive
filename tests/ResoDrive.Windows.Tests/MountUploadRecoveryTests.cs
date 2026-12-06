@@ -281,6 +281,30 @@ public sealed class MountUploadRecoveryTests : IDisposable
     }
 
     [Fact]
+    public async Task RenamedMetadataInvalidatesTheWatchedProofBeforeTheCacheCanBeRetired()
+    {
+        var token = CancellationToken.None;
+        var data = Path.Combine(_paths.Cache, "vfs", "remote");
+        Directory.CreateDirectory(data);
+        await File.WriteAllTextAsync(Path.Combine(data, "cached"), "file", token);
+        var metadata = Path.Combine(Metadata, "cached");
+        await File.WriteAllTextAsync(metadata, """{"Dirty":false,"Size":4}""", token);
+        using var inspection = new OfflineCacheInspection(_paths);
+        var entry = new MountRecoveryEntry(Guid.NewGuid(), "remote:", [], "Drive", Metadata);
+        var clean = await inspection.CheckRecoveryAsync(entry, token);
+        Assert.NotNull(clean);
+        Assert.True(clean.Clean && clean.IsCurrent());
+
+        File.Move(metadata, Path.Combine(Metadata, "renamed"));
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(4));
+        while (clean.IsCurrent()) await Task.Delay(25, deadline.Token);
+        var unpaired = await inspection.CheckRecoveryAsync(entry, token);
+        Assert.NotNull(unpaired);
+        Assert.False(unpaired.Clean);
+    }
+
+    [Fact]
     public async Task DeletedDriveStillShowsRecoverableWorkAndBlocksShutdown()
     {
         var definition = Definition();

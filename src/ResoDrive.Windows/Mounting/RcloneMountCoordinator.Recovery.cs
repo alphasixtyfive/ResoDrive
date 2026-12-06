@@ -14,65 +14,97 @@ public sealed partial class RcloneMountCoordinator
         ArgumentNullException.ThrowIfNull(paths);
         try
         {
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-            deadline.CancelAfter(TimeSpan.FromSeconds(3));
-            var inspectionToken = deadline.Token;
-            using var recovery = new MountRecoveryStore(paths);
-            using var ownership = new MountOwnershipStore(paths);
-            var owned = await ownership.LoadAsync(inspectionToken).ConfigureAwait(false);
-            var metadata = Path.Combine(paths.Cache, "vfsMeta");
-            var data = Path.Combine(paths.Cache, "vfs");
-            ManagedDataPath.ValidateAncestors(metadata);
-            ManagedDataPath.ValidateAncestors(data);
-            var dirty = false;
-            if (Directory.Exists(metadata))
-            {
-                foreach (var directory in Directory.EnumerateDirectories(metadata))
-                    dirty |= DirtyCacheReader.Read(directory, paths.Cache, inspectionToken).Files.Count > 0;
-                dirty |= Directory.EnumerateFiles(metadata).Any();
-            }
-            return owned.Any(mount => !MountOwnershipStore.IsDefinitelyGone(mount)) || dirty ||
-                HasUnverifiedCacheFiles(data, metadata, inspectionToken) ||
-                recovery.GetEntries().Any(entry => !RecoveryCacheIsClean(entry, paths.Cache, inspectionToken))
-                ? Result.Failure("mount.upload_status_unknown", "Cached files may still need recovery. Restore the drive configuration before updating.", true)
-                : Result.Success();
+            if (!await OfflineOwnersAreGoneAsync(paths, token).ConfigureAwait(false)) return OfflineCacheUnverified();
+            var cache = await Task.Run(() => ReadOfflineCache(paths, token), token).ConfigureAwait(false);
+            return await ConfirmOfflineCacheAsync(paths, cache, token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
-        { return Result.Failure("mount.upload_status_unknown", "Cached uploads could not be checked in time.", true); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or ArgumentException)
         {
             return Result.Failure("mount.upload_status_unknown", "Cached uploads could not be checked.", true);
         }
     }
 
+    internal static OperationResult OfflineCacheUnverified() => Result.Failure("mount.upload_status_unknown",
+        "Cached files may still need recovery. Restore the drive configuration before updating.", true);
+
+    internal static (bool Clean, bool Empty) ReadOfflineCache(ApplicationPaths paths, CancellationToken token)
+    {
+        var metadata = Path.Combine(paths.Cache, "vfsMeta");
+        var data = Path.Combine(paths.Cache, "vfs");
+        ManagedDataPath.ValidateAncestors(metadata);
+        ManagedDataPath.ValidateAncestors(data);
+        var sawMetadata = false;
+        if (ManagedDataPath.Attributes(metadata) is not null)
+        {
+            foreach (var (directory, attributes) in DirtyCacheReader.Entries(metadata))
+            {
+                token.ThrowIfCancellationRequested();
+                if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
+                    return (false, false);
+                var status = DirtyCacheReader.Read(directory, paths.Cache, token, stopAtFirstDirty: true);
+                if (status.Files.Count != 0) return (false, false);
+                sawMetadata |= status.SawMetadata;
+            }
+        }
+        return (!HasUnverifiedCacheFiles(data, metadata, token), !sawMetadata);
+    }
+
+    internal static async Task<OperationResult> ConfirmOfflineCacheAsync(ApplicationPaths paths,
+        (bool Clean, bool Empty) cache, CancellationToken token)
+    {
+        if (!cache.Clean || !await OfflineOwnersAreGoneAsync(paths, token).ConfigureAwait(false))
+            return OfflineCacheUnverified();
+        // An earlier full inspection covered every metadata and data file. Only
+        // the recovery records and their scope safety need a second verification.
+        using var recovery = new MountRecoveryStore(paths);
+        foreach (var entry in recovery.GetEntries())
+        {
+            token.ThrowIfCancellationRequested();
+            if (entry.MetadataPath is { } path) _ = GetRecordedRecoveryCachePaths(path, paths.Cache);
+            else if (!cache.Empty) return OfflineCacheUnverified();
+        }
+        return Result.Success();
+    }
+
+    internal static async Task<bool> OfflineOwnersAreGoneAsync(ApplicationPaths paths, CancellationToken token)
+    {
+        using var ownership = new MountOwnershipStore(paths);
+        var owned = await ownership.LoadAsync(token).ConfigureAwait(false);
+        return owned.All(MountOwnershipStore.IsDefinitelyGone);
+    }
+
     private IEnumerable<MountId> GetRecoveryMountIds() =>
         _unverifiedOwnedWork.Keys.Concat(_recovery.GetEntries().Select(entry => entry.MountId)).Distinct()
             .Select(id => new MountId(id));
 
-    private async Task<bool> InspectAndRetireCleanRecoveryAsync(CancellationToken token)
+    private enum RecoveryStatus { Clear, Checking, Blocking }
+
+    private async Task<RecoveryStatus> InspectAndRetireCleanRecoveryAsync(CancellationToken token)
     {
         var ids = GetRecoveryMountIds().Where(id => !_sessions.ContainsKey(id) || _unverifiedOwnedWork.ContainsKey(id.Value));
         var pending = await Task.WhenAll(ids.Select(id => InspectRecoveryAsync(id, token))).ConfigureAwait(false);
-        return pending.Contains(true);
+        return pending.DefaultIfEmpty(RecoveryStatus.Clear).Max();
     }
 
-    private async Task<bool> InspectRecoveryAsync(MountId id, CancellationToken token)
+    private async Task<RecoveryStatus> InspectRecoveryAsync(MountId id, CancellationToken token)
     {
         var gate = OperationGate(id);
-        if (!await gate.WaitAsync(0, token).ConfigureAwait(false)) return true;
+        if (!await gate.WaitAsync(0, token).ConfigureAwait(false)) return RecoveryStatus.Blocking;
         try
         {
             if (_unverifiedOwnedWork.TryGetValue(id.Value, out var owner))
             {
-                if (!MountOwnershipStore.IsDefinitelyGone(owner)) return true;
+                if (!MountOwnershipStore.IsDefinitelyGone(owner)) return RecoveryStatus.Blocking;
                 await RetirePreviousProcessAsync(id.Value, token).ConfigureAwait(false);
                 if (_recovery.Find(id) is null) ClearRecoverySnapshot(id);
             }
-            if (_sessions.ContainsKey(id) || _recovery.Find(id) is not { } entry) return false;
-            if (!await RecoveryCacheIsCleanAsync(entry, token).ConfigureAwait(false)) return true;
+            if (_sessions.ContainsKey(id) || _recovery.Find(id) is not { } entry) return RecoveryStatus.Clear;
+            var proof = await _recordedCacheInspection.CheckRecoveryAsync(entry, token).ConfigureAwait(false);
+            if (proof is null || !proof.IsCurrent()) return RecoveryStatus.Checking;
+            if (!proof.Clean) return RecoveryStatus.Blocking;
             await _recovery.RemoveAsync(id, token).ConfigureAwait(false);
             ClearRecoverySnapshot(id);
-            return false;
+            return RecoveryStatus.Clear;
         }
         finally { gate.Release(); }
     }
@@ -164,6 +196,7 @@ public sealed partial class RcloneMountCoordinator
         await _ownership.RemoveAsync(mountId, token).ConfigureAwait(false);
         _unverifiedOwnedWork.TryRemove(mountId, out _);
         _controls.Remove(mountId);
+        _recordedCacheInspection.Forget(new MountId(mountId));
     }
 
     private async Task ResumePendingCacheRecoveryAsync(
@@ -233,20 +266,10 @@ public sealed partial class RcloneMountCoordinator
         finally { gate.Release(); }
     }
 
-    private async Task<bool> RecoveryCacheIsCleanAsync(MountRecoveryEntry entry, CancellationToken token)
-    {
-        try
-        {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-            timeout.CancelAfter(TimeSpan.FromSeconds(3));
-            return await Task.Run(() => RecoveryCacheIsClean(entry, _paths.Cache, timeout.Token), timeout.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested) { return false; }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or ArgumentException or NotSupportedException)
-        { return false; }
-    }
+    private async Task<bool> RecoveryCacheIsCleanAsync(MountRecoveryEntry entry, CancellationToken token) =>
+        await _recordedCacheInspection.CheckRecoveryAsync(entry, token).ConfigureAwait(false) is { Clean: true } proof && proof.IsCurrent();
 
-    private static bool RecoveryCacheIsClean(MountRecoveryEntry entry, string cacheRoot, CancellationToken token)
+    internal static bool RecoveryCacheIsClean(MountRecoveryEntry entry, string cacheRoot, CancellationToken token)
     {
         if (entry.MetadataPath is null)
         {
@@ -256,7 +279,7 @@ public sealed partial class RcloneMountCoordinator
                 !HasUnverifiedCacheFiles(Path.Combine(cacheRoot, "vfs"), null, token);
         }
         var (metadata, data) = GetRecordedRecoveryCachePaths(entry.MetadataPath, cacheRoot);
-        return (ManagedDataPath.Attributes(metadata) is null || DirtyCacheReader.Read(metadata, cacheRoot, token).Files.Count == 0) &&
+        return (ManagedDataPath.Attributes(metadata) is null || DirtyCacheReader.Read(metadata, cacheRoot, token, stopAtFirstDirty: true).Files.Count == 0) &&
             !HasUnverifiedCacheFiles(data, metadata, token);
     }
 
@@ -276,27 +299,42 @@ public sealed partial class RcloneMountCoordinator
         token.ThrowIfCancellationRequested();
         ManagedDataPath.ValidateAncestors(data);
         if (ManagedDataPath.Attributes(data) is null) return false;
-        var directories = new Stack<string>();
-        directories.Push(data);
-        var inspected = 0;
-        while (directories.TryPop(out var directory))
+        var directories = new Stack<(string Data, string? Metadata)>();
+        directories.Push((data, metadata));
+        while (directories.TryPop(out var scope))
         {
-            ManagedDataPath.ValidateAncestors(directory);
-            foreach (var entry in Directory.EnumerateFileSystemEntries(directory))
+            token.ThrowIfCancellationRequested();
+            ManagedDataPath.ValidateAncestors(scope.Data);
+            using var entries = DirtyCacheReader.Entries(scope.Data).GetEnumerator();
+            if (!entries.MoveNext()) continue;
+            // File attributes are available from directory enumeration. Build only
+            // this directory's set when data exists, avoiding a second disk lookup
+            // for each normally matching data file.
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            if (scope.Metadata is not null) ManagedDataPath.ValidateAncestors(scope.Metadata);
+            if (scope.Metadata is { } counterpart && ManagedDataPath.Attributes(counterpart) is { } attributes &&
+                (attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == FileAttributes.Directory)
+            {
+                foreach (var (path, flags) in DirtyCacheReader.Entries(counterpart))
+                {
+                    token.ThrowIfCancellationRequested();
+                    if ((flags & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0) names.Add(Path.GetFileName(path));
+                }
+            }
+            do
             {
                 token.ThrowIfCancellationRequested();
-                if (++inspected > 100_000) throw new IOException("Cache data exceeds the inspection limit.");
-                var attributes = File.GetAttributes(entry);
-                if ((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Cache data contains a linked path.");
-                if ((attributes & FileAttributes.Directory) != 0)
+                var (entry, flags) = entries.Current;
+                if ((flags & FileAttributes.ReparsePoint) != 0) throw new IOException("Cache data contains a linked path.");
+                var name = Path.GetFileName(entry);
+                var metadataEntry = scope.Metadata is null ? null : Path.Combine(scope.Metadata, name);
+                if ((flags & FileAttributes.Directory) != 0)
                 {
-                    if (independentlyOwnedDirectories?.Contains(entry) != true) directories.Push(entry);
+                    if (independentlyOwnedDirectories?.Contains(entry) != true) directories.Push((entry, metadataEntry));
                 }
-                else if (metadata is null ||
-                    ManagedDataPath.Attributes(Path.Combine(metadata, Path.GetRelativePath(data, entry))) is not { } counterpart ||
-                    (counterpart & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
-                    return true;
-            }
+                else if (!names.Contains(name) && (metadataEntry is null || ManagedDataPath.Attributes(metadataEntry) is not { } matching ||
+                    (matching & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)) return true;
+            } while (entries.MoveNext());
         }
         return false;
     }
@@ -306,6 +344,7 @@ public sealed partial class RcloneMountCoordinator
 
     private void ClearRecoverySnapshot(MountId id)
     {
+        _recordedCacheInspection.Forget(id);
         if (_unverifiedOwnedWork.ContainsKey(id.Value) || _sessions.ContainsKey(id)) return;
         if (_definitions.TryGetValue(id, out var definition))
         {

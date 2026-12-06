@@ -24,6 +24,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
     private readonly MountControlStore _controls;
     private readonly ProcessDiagnosticLog _diagnostics;
     private readonly MountCacheWatcher _cacheWatcher;
+    private readonly OfflineCacheInspection _recordedCacheInspection;
     private readonly ConcurrentDictionary<Guid, OwnedMount> _unverifiedOwnedWork = new();
     private readonly ConcurrentDictionary<MountId, MountDefinition> _definitions = new();
     private readonly ConcurrentDictionary<MountId, Session> _sessions = new();
@@ -61,6 +62,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
         _controls = new(paths);
         _diagnostics = new(paths, "host");
         _cacheWatcher = new MountCacheWatcher(paths.Cache, InvalidateUploadStatus);
+        _recordedCacheInspection = new(paths);
     }
 
     public event EventHandler? UploadStatusInvalidated;
@@ -290,7 +292,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
             finally
             {
                 foreach (var session in _sessions.Values)
-                    session.ControlClient?.Dispose();
+                    session.DisposeTransferChecks();
                 _gate.Release();
                 _gate.Dispose();
                 _launchGate.Dispose();
@@ -298,6 +300,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
                     operationGate.Dispose();
                 _ownership.Dispose();
                 _recovery.Dispose();
+                _recordedCacheInspection.Dispose();
                 _lifetime.Dispose();
             }
         }
@@ -368,7 +371,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
             }
             var target = Target(definition.Target);
             var configuration = await ReadMountConfigurationAsync(definition, cancellationToken).ConfigureAwait(false);
-            if (HasUnverifiedMountConflict(definition))
+            if (HasUnverifiedMountConflict(definition, configuration.StorageScope))
                 return Result.Failure("mount.recovery_unknown", "A surviving process may still be using this drive or its cache. Restore its original configuration before reconnecting.", true);
             CacheArchivePlan? archive = null;
             MountRecoveryEntry? unlocatedRecovery = null;
@@ -434,14 +437,19 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
                 return Fail(definition, "mount.config_changed", "The drive configuration changed while mounting. Try again.");
             await _launchGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             launchReserved = true;
-            if (HasUnverifiedMountConflict(definition))
+            if (HasUnverifiedMountConflict(definition, configuration.StorageScope))
                 return Result.Failure("mount.recovery_unknown", "A surviving process may still be using this drive or its cache. Restore its original configuration before reconnecting.", true);
             if (_sessions.Values.Any(session => Target(session.Definition.Target).Equals(target, StringComparison.OrdinalIgnoreCase)))
             {
                 return Fail(definition, "mount.target_reserved", $"Target {target} is already reserved by ResoDrive.");
             }
-            if (_sessions.Values.Any(session => CacheScopesOverlap(session.Definition, definition)))
+            if (_sessions.Values.Any(session => CacheScopesOverlap(session.Definition, definition) ||
+                    OwnedStorageMayOverlap(session.Definition.Id, Source(session.Definition), configuration.StorageScope)))
                 return Fail(definition, "mount.cache_in_use", "Another connected drive uses overlapping storage and cache. Disconnect it before connecting this drive.");
+            if (configuration.StorageScope is { } storage && _recovery.GetEntries().Any(entry =>
+                    entry.MountId != mountId.Value && (storage.CacheOverlaps(entry.StorageScope) ||
+                        RecordedStoragePathOverlaps(storage, entry.MetadataPath))))
+                return Fail(definition, "mount.cache_recovery_pending", "Another drive has recovery files in this cache. Reconnect or recover that drive first.");
             if (!ConnectionRequestIsCurrent(mountId, connectionGeneration)) return Result.Success();
             if (unlocatedRecovery is not null)
             {
@@ -449,7 +457,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
                 recoveryDeadline.CancelAfter(CacheArchiveTimeout);
                 try
                 {
-                    if (!await TryRetireUnlocatedCacheAsync(definition, unlocatedRecovery, configuration.Exact, recoveryDeadline.Token).ConfigureAwait(false))
+                    if (!await TryRetireUnlocatedCacheAsync(definition, unlocatedRecovery, configuration, recoveryDeadline.Token).ConfigureAwait(false))
                         return Fail(definition, "mount.cache_identity_changed", CacheIdentityChangedStatus);
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -460,7 +468,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
             if (archive is not null)
                 await ArchivePlanAsync(definition, archive, cancellationToken).ConfigureAwait(false);
             await _recovery.RecordAsync(definition, _recovery.Find(mountId)?.MetadataPath,
-                cancellationToken, configuration.Exact, configuration.CredentialScope).ConfigureAwait(false);
+                cancellationToken, configuration.Exact, configuration.CredentialScope, configuration.StorageScope).ConfigureAwait(false);
             // Reconnect settings can change while inventory and journal I/O await.
             // Check the current policy again immediately before launching rclone.
             if (intent == StartIntent.Reconnect && (!_definitions.TryGetValue(mountId, out var latest) || !CanRestart(mountId, latest)))
@@ -568,7 +576,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
             }
             lock (session.StatusGate)
             {
-                if (transfers.Generation != Volatile.Read(ref session.CacheGeneration))
+                if (TransferCheckChanged(session, transfers))
                     return Result.Failure("mount.uploads_pending", "Cached files changed while checking uploads. Close open documents and try again after uploads finish.", true);
                 RetireConnectionWait(id);
                 session.RequestStop();
@@ -771,6 +779,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
                     // stale record, so cleanup failure must not retain a dead session.
                 }
                 var sessions = (ICollection<KeyValuePair<MountId, Session>>)_sessions;
+                _recordedCacheInspection.Forget(session.Definition.Id);
                 if (sessions.Remove(new KeyValuePair<MountId, Session>(session.Definition.Id, session)))
                 {
                     Publish(Snapshot(session.Definition, MountLifecycle.Stopped, "Not mounted"));
@@ -779,20 +788,43 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
         }
         finally
         {
-            session.ControlClient?.Dispose();
+            session.DisposeTransferChecks();
             session.Process.Dispose();
             session.CleanupGate.Release();
         }
     }
 
-    private bool HasUnverifiedMountConflict(MountDefinition definition)
+    private bool HasUnverifiedMountConflict(MountDefinition definition, MountStorageScope? scope)
     {
         var target = Target(definition.Target);
         return _unverifiedOwnedWork.Values.Any(owned =>
             owned.MountId == definition.Id.Value ||
             MountTargetMayOverlap(owned.Target, target) ||
             CacheSourceMayOverlap(owned.Source, definition) ||
+            OwnedStorageMayOverlap(new MountId(owned.MountId), owned.Source, scope) ||
             RecordedCacheMayOverlap(owned, definition));
+    }
+
+    private bool OwnedStorageMayOverlap(MountId id, string source, MountStorageScope? scope)
+    {
+        if (scope is null) return false;
+        var entry = _recovery.Find(id);
+        return entry is not null && entry.Source == source &&
+            (scope.Overlaps(entry.StorageScope) || RecordedStoragePathOverlaps(scope, entry.MetadataPath));
+    }
+
+    private bool RecordedStoragePathOverlaps(MountStorageScope scope, string? metadataPath)
+    {
+        if (metadataPath is null) return false;
+        try
+        {
+            // Older journals recorded the engine's actual directory but not its
+            // endpoint. Use that directory without reinterpreting the old alias.
+            var relative = Path.GetRelativePath(Path.Combine(_paths.Cache, "vfsMeta"), DirtyCacheReader.ValidatePath(metadataPath, _paths.Cache))
+                .Replace('\\', '/');
+            return MountStorageScope.PathsOverlap(scope.CachePath, relative);
+        }
+        catch (Exception exception) when (Expected(exception)) { return false; }
     }
 
     private bool RecordedCacheMayOverlap(OwnedMount owned, MountDefinition definition)
@@ -845,9 +877,7 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
     {
         var left = RemotePathUtility.Normalize(first).Trim('/');
         var right = RemotePathUtility.Normalize(second).Trim('/');
-        return left.Length == 0 || right.Length == 0 || left.Equals(right, StringComparison.OrdinalIgnoreCase) ||
-            left.StartsWith(right + "/", StringComparison.OrdinalIgnoreCase) ||
-            right.StartsWith(left + "/", StringComparison.OrdinalIgnoreCase);
+        return MountStorageScope.PathsOverlap(left, right);
     }
 
     internal IRcloneRemoteConfigurationAccess RemoteConfiguration { get; init; } = new RcloneRemoteConfigurationAccess();
@@ -860,27 +890,40 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
     {
         _connectionEndpoints.TryRemove(definition.Id, out _);
         await using var stream = OpenMountConfiguration();
+        var environmentOverrides = CacheEnvironmentHasOverrides();
         if (File.Exists(_paths.ConfigSecretFile))
         {
-            var remotes = await RemoteConfiguration.ReadAsync(_rclonePath, _configPath,
-                RclonePasswordCommand.Create(), [definition.RemoteName], token).ConfigureAwait(false);
+            var remotes = await RemoteConfiguration.ReadMountAsync(_rclonePath, _configPath,
+                RclonePasswordCommand.Create(), definition.RemoteName, token).ConfigureAwait(false);
             if (!remotes.TryGetValue(definition.RemoteName, out var values))
                 throw new IOException("The drive's protected configuration could not be verified.");
             SetConnectionEndpoint(definition, values);
-            var configuration = MountCacheConfiguration.FromProtectedRemote(values, CacheEnvironmentHasOverrides());
-            if (configuration.CredentialScope is null) return configuration;
+            var scope = environmentOverrides ? null : MountStorageScope.Resolve(definition.RemoteName, definition.RemotePath, remotes);
+            var alias = values.GetValueOrDefault("type") == "alias";
+            var configuration = alias
+                ? new MountCacheConfiguration(MountCacheConfiguration.FingerprintAlias(remotes))
+                : MountCacheConfiguration.FromProtectedRemote(values, environmentOverrides);
+            if (configuration.CredentialScope is null && scope is null && !alias) return configuration;
+            var protectedHash = Convert.ToHexString(await SHA256.HashDataAsync(stream, token).ConfigureAwait(false));
             return configuration with
             {
-                ProtectedFileHash = Convert.ToHexString(await SHA256.HashDataAsync(stream, token).ConfigureAwait(false))
+                Exact = alias && scope is null ? "unresolved-alias:" + protectedHash : configuration.Exact,
+                ProtectedFileHash = protectedHash,
+                StorageScope = scope
             };
         }
-        var fingerprint = "file:" + Convert.ToHexString(await SHA256.HashDataAsync(stream, token).ConfigureAwait(false));
+        var hash = Convert.ToHexString(await SHA256.HashDataAsync(stream, token).ConfigureAwait(false));
+        var fingerprint = "file:" + hash;
         if (stream.Length <= 4 * 1024 * 1024)
         {
             stream.Position = 0;
             using var reader = new StreamReader(stream, leaveOpen: true);
-            var metadata = RcloneConnectionMetadataService.Parse(await reader.ReadToEndAsync(token).ConfigureAwait(false));
+            var text = await reader.ReadToEndAsync(token).ConfigureAwait(false);
+            var metadata = RcloneConnectionMetadataService.Parse(text);
             SetConnectionEndpoint(definition, metadata.GetValueOrDefault(definition.RemoteName));
+            var scope = environmentOverrides ? null : MountStorageScope.Resolve(definition.RemoteName, definition.RemotePath,
+                MountStorageScope.ParsePlainConfig(text));
+            if (scope is not null) return new(fingerprint) { ProtectedFileHash = hash, StorageScope = scope };
         }
         else _connectionEndpoints.TryRemove(definition.Id, out _);
         return new(fingerprint);
@@ -1110,9 +1153,16 @@ public sealed partial class RcloneMountCoordinator : IAsyncDisposable
         public SemaphoreSlim CleanupGate { get; } = new(1, 1);
         public SemaphoreSlim TransferGate { get; } = new(1, 1);
         public VfsTransferStatus? LastTransfers { get; set; }
-        public (DirtyCacheStatus Value, long Generation, long Timestamp, DateTimeOffset ObservedAt)? MetadataSample { get; set; }
+        public CacheInspection<CacheInspectionKey, DirtyCacheStatus> CacheInspection { get; } = new();
+        public string? ObservedMetadataPath;
         public bool CacheMetadataInvalid { get; set; }
         public long CacheGeneration;
+
+        public void DisposeTransferChecks()
+        {
+            CacheInspection.Dispose();
+            ControlClient?.Dispose();
+        }
         public (bool Ready, long Began, long Last)? ReadinessWindow { get; set; }
         public object StatusGate { get; } = new();
         public MountReadinessProbe? ReadinessProbe { get; set; }

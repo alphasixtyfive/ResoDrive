@@ -33,6 +33,11 @@ public sealed class InstallationPreparationService
         {
             progress?.Report("Checking uploads and stopping background work…");
             var response = await _runtime.ShutdownAsync(directory, timeout.Token).ConfigureAwait(false);
+            while (response.ErrorCode == "mount.cache_checking")
+            {
+                await Task.Delay(500, timeout.Token).ConfigureAwait(false);
+                response = await _runtime.ShutdownAsync(directory, timeout.Token).ConfigureAwait(false);
+            }
             if (response.ErrorCode == "host.unavailable")
             {
                 // An in-app update can have requested shutdown as the signed-in user,

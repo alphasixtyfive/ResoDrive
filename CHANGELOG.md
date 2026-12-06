@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.62] (6 December 2026)
+
+* Check large caches for pending uploads so clean drives can disconnect and the app can exit or update.
+* Detect overlapping drive locations across different connection names when their server, account, and folders can be verified.
+* Keep valid drives available when an individual settings entry is invalid and retry temporary failures in the background service.
+* Offer recovery for an unresponsive drive when its uploads are confirmed clear, and retain pending files through supported credential changes.
+* Prevent interrupted sync jobs from continuing after the background service stops unexpectedly.
+
 ## [0.3.61] (6 December 2026)
 
 * Check drive health independently and keep slow drive checks from delaying unrelated mount commands.

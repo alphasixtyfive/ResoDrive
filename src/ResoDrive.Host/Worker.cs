@@ -15,6 +15,7 @@ public sealed partial class Worker : BackgroundService
     private static readonly TimeSpan OperationDrainTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan ClientRequestTimeout = TimeSpan.FromSeconds(10);
     private readonly ApplicationPaths _paths;
+    private readonly OfflineCacheInspection _offlineCache;
     private readonly ILogger<Worker> _logger;
     private readonly IHostApplicationLifetime _applicationLifetime;
     private readonly SemaphoreSlim _reloadGate = new(1, 1);
@@ -42,7 +43,7 @@ public sealed partial class Worker : BackgroundService
     private List<MountDefinition> _definitions = [];
     private int _taskId;
     private bool _firstSchedulePass = true;
-    private bool _shutdownRequested;
+    private volatile bool _shutdownRequested;
     internal bool CanResumeRemoteWipe { get; private set; } = true;
     internal bool RestartForRemoteWipe { get; private set; }
     private bool _recoveringRemoteWipe;
@@ -70,6 +71,7 @@ public sealed partial class Worker : BackgroundService
         Func<CancellationToken, Task>? beforeFirstAutoMountQueue = null)
     {
         _paths = paths;
+        _offlineCache = new(paths);
         _logger = logger;
         _applicationLifetime = applicationLifetime;
         _remoteWipeClient = remoteWipeClient;
@@ -175,6 +177,7 @@ public sealed partial class Worker : BackgroundService
 
     public override void Dispose()
     {
+        _offlineCache.Dispose();
         _remoteWipeClient.Dispose();
         NativeSessionGuard? sessionGuard;
         lock (_sessionProtectionGate) { sessionGuard = _sessionGuard; _sessionGuard = null; }
@@ -307,13 +310,19 @@ public sealed partial class Worker : BackgroundService
                 return new(false, "host.not_ready", "The background host is not ready.");
             return await HandleStopCommandAsync(request, new MountId(id), coordinator, token).ConfigureAwait(false);
         }
+        if (command == "check-uploads")
+        {
+            if (_shutdownRequested)
+                return new(false, "host.stopping", "ResoDrive is stopping. Try again after it restarts.");
+            // The final shutdown request checks again. This preflight must not
+            // hold the gate used by other drives while a cache is being checked.
+            return Response(await CheckPendingUploadsAsync(token).ConfigureAwait(false));
+        }
         await _reloadGate.WaitAsync(token).ConfigureAwait(false);
         try
         {
             if (_shutdownRequested)
                 return new(false, "host.stopping", "ResoDrive is stopping. Try again after it restarts.");
-            if (command == "check-uploads")
-                return Response(await CheckPendingUploadsAsync(token).ConfigureAwait(false));
             if (command == "cancel-cache-recovery")
             {
                 var recovery = CacheRecoveryStatus(request);

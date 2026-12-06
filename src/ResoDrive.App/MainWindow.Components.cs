@@ -331,7 +331,8 @@ public partial class MainWindow
             if (!CanInteractWithHost) return;
             _hostConnection.Suspend();
             _timer.Stop();
-            var uploads = await HostClient.SendAsync(new HostRequest("check-uploads"), _lifetimeCancellation.Token);
+            var uploads = await WaitForCacheCheckAsync(
+                token => HostClient.SendAsync(new HostRequest("check-uploads"), token), _lifetimeCancellation.Token);
             if (!uploads.Succeeded &&
                 (uploads.ErrorCode != "host.unavailable" || IsInstalledHostProcessRunning()))
             {
@@ -340,10 +341,8 @@ public partial class MainWindow
             }
             using var stoppingHost = ApplicationUpdateHandoff.OpenHostForShutdown(uploads);
             SetLiveText(ApplicationUpdateStatusText, "Stopping mounted drives and sync jobs…");
-            var shutdown = await HostClient.SendAsync(
-                new HostRequest("shutdown", Confirmed: true),
-                TimeSpan.FromSeconds(15),
-                _lifetimeCancellation.Token);
+            var shutdown = await WaitForCacheCheckAsync(
+                token => HostClient.SendAsync(new HostRequest("shutdown", Confirmed: true), token), _lifetimeCancellation.Token);
             if (!shutdown.Succeeded &&
                 (shutdown.ErrorCode != "host.unavailable" || IsInstalledHostProcessRunning()))
             {

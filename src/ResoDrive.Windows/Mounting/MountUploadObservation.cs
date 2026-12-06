@@ -6,12 +6,21 @@ internal sealed record MountUploadObservation(VfsTransferStatus? Current, VfsTra
 {
     internal bool VerificationIncomplete => Current is null || Current.VerificationIncomplete || Checking;
     internal long Generation { get; init; }
+    internal long? WatcherEpoch { get; init; }
+    internal long? CacheScanTimestamp { get; init; }
     internal bool CacheMetadataInvalid { get; init; }
+    internal bool WaitingForCacheScan { get; init; }
+    internal bool OnlyWaitingForCacheScan => WaitingForCacheScan && !CacheMetadataInvalid &&
+        !HasKnownWork(Current) && !HasKnownWork(LastKnown);
+
+    private static bool HasKnownWork(VfsTransferStatus? status) =>
+        status is { Queued: > 0 } or { Uploading: > 0 } or { Dirty: > 0 } or { Errors: > 0 } or { OutOfSpace: true };
     internal MountUploadObservation DuringCacheChange() => this with
     {
         Current = Current?.NeedsAttention == true ? Current : null,
         LastKnown = Current?.NeedsAttention == true ? Current : LastKnown,
         Checking = true,
+        WaitingForCacheScan = false,
     };
     // Losing contact with rclone must not clear an earlier warning about local work.
     public bool BlocksStop => Checking || Current is null || Current.NeedsAttention;

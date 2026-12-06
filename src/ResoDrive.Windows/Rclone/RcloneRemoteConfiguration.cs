@@ -8,6 +8,10 @@ internal interface IRcloneRemoteConfigurationAccess
     Task<IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>> ReadAsync(
         string executablePath, string configPath, string passwordCommand,
         IReadOnlyCollection<string> remoteNames, CancellationToken token);
+
+    Task<IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>> ReadMountAsync(
+        string executablePath, string configPath, string passwordCommand, string remoteName, CancellationToken token) =>
+        ReadAsync(executablePath, configPath, passwordCommand, [remoteName], token);
 }
 
 /// <summary>Reads selected remotes through an isolated rclone process without changing credentials.</summary>
@@ -20,9 +24,18 @@ internal sealed class RcloneRemoteConfigurationAccess : IRcloneRemoteConfigurati
     internal RcloneRemoteConfigurationAccess(IRcloneRcSessionFactory sessions) =>
         _sessions = sessions ?? throw new ArgumentNullException(nameof(sessions));
 
-    public async Task<IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>> ReadAsync(
+    public Task<IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>> ReadAsync(
         string executablePath, string configPath, string passwordCommand,
-        IReadOnlyCollection<string> remoteNames, CancellationToken token)
+        IReadOnlyCollection<string> remoteNames, CancellationToken token) =>
+        ReadCoreAsync(executablePath, configPath, passwordCommand, remoteNames, followAliases: false, token);
+
+    public Task<IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>> ReadMountAsync(
+        string executablePath, string configPath, string passwordCommand, string remoteName, CancellationToken token) =>
+        ReadCoreAsync(executablePath, configPath, passwordCommand, [remoteName], followAliases: true, token);
+
+    private async Task<IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>> ReadCoreAsync(
+        string executablePath, string configPath, string passwordCommand,
+        IReadOnlyCollection<string> remoteNames, bool followAliases, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(remoteNames);
         ValidatePaths(executablePath, configPath, passwordCommand);
@@ -36,10 +49,16 @@ internal sealed class RcloneRemoteConfigurationAccess : IRcloneRemoteConfigurati
             await using var session = await _sessions.StartAsync(
                 Path.GetFullPath(executablePath), Path.GetFullPath(configPath), passwordCommand, token).ConfigureAwait(false);
             var available = (await session.ListRemotesAsync(token).ConfigureAwait(false)).ToHashSet(StringComparer.Ordinal);
-            foreach (var name in remoteNames.Distinct(StringComparer.Ordinal).Where(available.Contains))
+            foreach (var selected in remoteNames.Distinct(StringComparer.Ordinal))
             {
-                token.ThrowIfCancellationRequested();
-                result.Add(name, await session.GetConfigAsync(name, token).ConfigureAwait(false));
+                var name = selected;
+                for (var depth = 0; depth <= MountStorageScope.MaximumAliasDepth && available.Contains(name) && !result.ContainsKey(name); depth++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var config = await session.GetConfigAsync(name, token).ConfigureAwait(false);
+                    result.Add(name, config);
+                    if (!followAliases || !MountStorageScope.TryAliasTarget(config, out name, out _)) break;
+                }
             }
             return result;
         }

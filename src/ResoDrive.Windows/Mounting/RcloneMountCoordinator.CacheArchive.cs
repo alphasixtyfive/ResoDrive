@@ -173,7 +173,7 @@ public sealed partial class RcloneMountCoordinator
             .Replace(Path.DirectorySeparatorChar, '/');
         // Compare the journal's source with the recorded physical cache scope.
         // Unusual engine path encodings must be handled with the original mount.
-        var expected = subfolder.Length == 0 ? remote : $"{remote}/{subfolder}";
+        var expected = entry.StorageScope?.CachePath ?? (subfolder.Length == 0 ? remote : $"{remote}/{subfolder}");
         if (!relative.Equals(expected, StringComparison.OrdinalIgnoreCase))
             throw new IOException("ResoDrive could not verify which drive owns this cache folder. Reconnect the original drive configuration.");
         return (metadata, data);
@@ -207,7 +207,7 @@ public sealed partial class RcloneMountCoordinator
         var separator = entry.Source.IndexOf(':');
         if (separator <= 0) throw new IOException("ResoDrive could not identify the cached drive safely.");
         var historical = definition with { RemoteName = entry.Source[..separator], RemotePath = entry.Source[(separator + 1)..] };
-        if (_sessions.ContainsKey(definition.Id) || HasUnverifiedMountConflict(historical) ||
+        if (_sessions.ContainsKey(definition.Id) || HasUnverifiedMountConflict(historical, entry.StorageScope) ||
             _sessions.Values.Any(session => LiveCacheMayOverlap(session.Definition.Id, Source(session.Definition), historical, entry)))
             throw new IOException("A drive is still using this cache. Disconnect it and try again.");
         var owned = await _ownership.LoadAsync(token).ConfigureAwait(false);
@@ -217,15 +217,17 @@ public sealed partial class RcloneMountCoordinator
             throw new IOException("ResoDrive could not confirm that all processes using this cache have stopped.");
         if (_recovery.GetEntries().Any(other => other.MountId != entry.MountId &&
                 (CacheSourceMayOverlap(other.Source, historical) ||
+                    entry.StorageScope?.CacheOverlaps(other.StorageScope) == true ||
                     CachePathsMayOverlap(entry.MetadataPath, other.MetadataPath))))
             throw new IOException("This cache overlaps another drive's recovery files. Keep both caches and reconnect the original drives.");
     }
 
     private bool LiveCacheMayOverlap(MountId id, string source, MountDefinition historical, MountRecoveryEntry entry)
     {
-        if (CacheSourceMayOverlap(source, historical)) return true;
+        if (CacheSourceMayOverlap(source, historical) || OwnedStorageMayOverlap(id, source, entry.StorageScope)) return true;
         if (_recovery.Find(id)?.MetadataPath is { } metadata)
             return entry.MetadataPath is null || CachePathsMayOverlap(entry.MetadataPath, metadata);
+        if (entry.StorageScope is not null && _recovery.Find(id)?.StorageScope is not null) return false;
         // A fresh WebDAV/SFTP session with a directly parsed configuration has
         // a known remote namespace. An adopted or alias process without a
         // recorded physical cache scope cannot prove disjointness this way.

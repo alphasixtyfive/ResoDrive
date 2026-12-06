@@ -6,6 +6,10 @@ namespace ResoDrive.Windows;
 internal readonly record struct MountCacheConfiguration(string Exact, string? CredentialScope = null)
 {
     internal string? ProtectedFileHash { get; init; }
+    internal MountStorageScope? StorageScope { get; init; }
+
+    internal static string FingerprintAlias(IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> selection) =>
+        "alias:" + Hash(selection.Select(entry => KeyValuePair.Create(entry.Key, Hash(entry.Value))));
 
     internal static MountCacheConfiguration FromProtectedRemote(
         IReadOnlyDictionary<string, string> values, bool hasEnvironmentOverrides)

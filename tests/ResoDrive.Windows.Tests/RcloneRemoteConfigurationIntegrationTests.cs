@@ -35,6 +35,10 @@ public sealed class RcloneRemoteConfigurationIntegrationTests
                 user = test-user
                 pass = YWFhYWFhYWFhYWFhYWFhYXMaGgIlEQ
 
+                [alias]
+                type = alias
+                remote = managed:docs
+
                 [other]
                 type = sftp
                 host = example.test
@@ -85,6 +89,14 @@ public sealed class RcloneRemoteConfigurationIntegrationTests
             Assert.NotNull(originalIdentity.CredentialScope);
             Assert.NotEqual(originalIdentity.Exact, rotatedIdentity.Exact);
             Assert.Equal(originalIdentity.CredentialScope, rotatedIdentity.CredentialScope);
+            var chain = await access.ReadMountAsync(executable, config, passwordCommand, "alias", default);
+            Assert.Equal(["alias", "managed"], chain.Keys);
+            var scope = MountStorageScope.Resolve("alias", "reports", chain);
+            Assert.NotNull(scope);
+            Assert.Equal("managed/docs/reports", scope.CachePath);
+            var rotatedChain = chain.ToDictionary();
+            rotatedChain["managed"] = rotated;
+            Assert.NotEqual(MountCacheConfiguration.FingerprintAlias(chain), MountCacheConfiguration.FingerprintAlias(rotatedChain));
             Assert.Equal(originalHash, SHA256.HashData(await File.ReadAllBytesAsync(config)));
             Assert.StartsWith("# Encrypted rclone configuration File", await File.ReadAllTextAsync(config), StringComparison.Ordinal);
         }

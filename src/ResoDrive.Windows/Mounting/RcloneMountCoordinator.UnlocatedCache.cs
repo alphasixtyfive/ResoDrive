@@ -9,20 +9,20 @@ public sealed partial class RcloneMountCoordinator
     // Recovery only retires this drive's record. Other sessions keep their files
     // and durable recovery records even when their known scopes contain uploads.
     private async Task<bool> TryRetireUnlocatedCacheAsync(MountDefinition definition, MountRecoveryEntry entry,
-        string expectedFingerprint, CancellationToken inspection)
+        MountCacheConfiguration expected, CancellationToken inspection)
     {
         if (entry.MetadataPath is not null || _sessions.ContainsKey(definition.Id) ||
-            HasUnverifiedMountConflict(definition)) return false;
+            HasUnverifiedMountConflict(definition, expected.StorageScope)) return false;
 
         var separator = entry.Source.IndexOf(':');
         if (separator <= 0) return false;
         var historical = definition with { RemoteName = entry.Source[..separator], RemotePath = entry.Source[(separator + 1)..] };
-        if (HasUnverifiedMountConflict(historical)) return false;
+        if (HasUnverifiedMountConflict(historical, entry.StorageScope)) return false;
 
         try
         {
             var currentConfiguration = await ReadMountConfigurationAsync(definition, inspection).ConfigureAwait(false);
-            if (currentConfiguration.Exact != expectedFingerprint) return false;
+            if (currentConfiguration.Exact != expected.Exact || currentConfiguration.StorageScope != expected.StorageScope) return false;
             var owned = await _ownership.LoadAsync(inspection).ConfigureAwait(false);
             var live = owned.Where(item => !MountOwnershipStore.IsDefinitelyGone(item)).ToArray();
             // The launcher cannot start a new process while we inspect. A process
@@ -37,6 +37,8 @@ public sealed partial class RcloneMountCoordinator
                 inspection.ThrowIfCancellationRequested();
                 if (owner.MountId == definition.Id.Value || MountTargetMayOverlap(owner.Target, Target(definition.Target)) ||
                     CacheSourceMayOverlap(owner.Source, definition) || CacheSourceMayOverlap(owner.Source, historical) ||
+                    OwnedStorageMayOverlap(new MountId(owner.MountId), owner.Source, expected.StorageScope) ||
+                    OwnedStorageMayOverlap(new MountId(owner.MountId), owner.Source, entry.StorageScope) ||
                     !_sessions.TryGetValue(new MountId(owner.MountId), out var session) || session.Stopping ||
                     ProcessTermination.HasExitedOrUnavailable(session.Process) || Owned(session) != owner ||
                     session.Control is null || session.LastTransfers is not { } observed) return false;

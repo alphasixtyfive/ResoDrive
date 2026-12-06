@@ -13,7 +13,7 @@ public sealed partial class Worker
         if (_mounts is not null) return await _mounts.CheckPendingUploadsAsync(token).ConfigureAwait(false);
         if (Volatile.Read(ref _settings) is null && Volatile.Read(ref _initializationFailure) is null)
             return Result.Failure("mount.upload_status_unknown", "ResoDrive is still checking cached uploads.", true);
-        return await RcloneMountCoordinator.CheckOfflineRecoveryAsync(_paths, token).ConfigureAwait(false);
+        return await _offlineCache.CheckAsync(token).ConfigureAwait(false);
     }
 
     private void UpdateSessionProtection()

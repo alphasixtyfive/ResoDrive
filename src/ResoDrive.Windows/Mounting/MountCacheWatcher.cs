@@ -11,6 +11,7 @@ internal sealed class MountCacheWatcher : IDisposable
     private readonly Action<string?, string?> _invalidate;
     private FileSystemWatcher? _rootWatcher;
     private FileSystemWatcher? _metadataWatcher;
+    private long _epoch;
     private bool _disposed;
 
     internal MountCacheWatcher(string cacheRoot, Action<string?, string?> invalidate)
@@ -32,7 +33,12 @@ internal sealed class MountCacheWatcher : IDisposable
 
     internal bool IsWatching
     {
-        get { lock (_gate) return _rootWatcher is not null && _metadataWatcher is not null; }
+        get => ActiveEpoch is not null;
+    }
+
+    internal long? ActiveEpoch
+    {
+        get { lock (_gate) return _rootWatcher is not null && _metadataWatcher is not null ? _epoch : null; }
     }
 
     internal bool EnsureWatching()
@@ -51,6 +57,7 @@ internal sealed class MountCacheWatcher : IDisposable
                     NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size,
                     includeSubdirectories: true, MetadataChanged);
                 rearmed = _metadataWatcher is not null;
+                if (rearmed) _epoch++;
             }
         }
         if (rearmed) _invalidate(null, null);
@@ -117,6 +124,7 @@ internal sealed class MountCacheWatcher : IDisposable
             }
             metadata = _metadataWatcher;
             _metadataWatcher = null;
+            _epoch++;
         }
         _invalidate(null, null);
         metadata?.Dispose();

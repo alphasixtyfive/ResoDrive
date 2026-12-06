@@ -1,15 +1,21 @@
+using System.Windows;
 using ResoDrive.Windows;
 
 namespace ResoDrive.App;
 
 public partial class MainWindow
 {
+    private const string CacheChecking = "mount.cache_checking";
+
     private static bool IsUploadGuard(HostResponse response) => response.ErrorCode is
         "mount.uploads_pending" or "mount.upload_recovery_pending" or "mount.upload_status_unknown";
 
     private async Task<HostResponse?> SendInteractiveMountActionAsync(MountRow row, string command)
     {
-        var response = await HostClient.SendAsync(new HostRequest(command, row.Id), _lifetimeCancellation.Token);
+        var request = new HostRequest(command, row.Id);
+        var response = command == "stop"
+            ? await WaitForCacheCheckAsync(token => HostClient.SendAsync(request, token), _lifetimeCancellation.Token)
+            : await HostClient.SendAsync(request, _lifetimeCancellation.Token);
         if (IsClosing || _settingsClosing || _lifetimeCancellation.IsCancellationRequested) return null;
         if (command != "stop" || response.Succeeded || !IsUploadGuard(response)) return response;
         RestoreWindow();
@@ -18,6 +24,28 @@ public partial class MainWindow
                 $"Disconnect {row.Name}?", "Disconnect anyway", "Keep connected", affirmativeIsDefault: false))
             return null;
         return await HostClient.SendAsync(new HostRequest("stop", row.Id, Confirmed: true, AllowPendingUploads: true), _lifetimeCancellation.Token);
+    }
+
+    internal static async Task<HostResponse> WaitForCacheCheckAsync(
+        Func<CancellationToken, Task<HostResponse>> send, CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromMinutes(2));
+        HostResponse? checking = null;
+        try
+        {
+            while (true)
+            {
+                var response = await send(deadline.Token).ConfigureAwait(false);
+                if (response.ErrorCode != CacheChecking) return response;
+                checking = response;
+                await Task.Delay(TimeSpan.FromMilliseconds(500), deadline.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (checking is not null && deadline.IsCancellationRequested && !token.IsCancellationRequested)
+        {
+            return checking;
+        }
     }
 
     private async void ExitApplication()
@@ -48,7 +76,16 @@ public partial class MainWindow
                     return;
                 }
             }
-            var response = await HostClient.SendAsync(new HostRequest("exit", Confirmed: true), TimeSpan.FromSeconds(15));
+            var exit = new HostRequest("exit", Confirmed: true);
+            var response = await WaitForCacheCheckAsync(token => HostClient.SendAsync(exit, token), _lifetimeCancellation.Token);
+            if (response.ErrorCode == CacheChecking)
+            {
+                _exitRequested = false;
+                RestoreWindow();
+                ModernMessageBox.Show(this, response.ErrorMessage ?? "ResoDrive is still checking the cache. Try again once the check finishes.",
+                    "Checking cache", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
             if (!response.Succeeded && IsUploadGuard(response))
             {
                 RestoreWindow();

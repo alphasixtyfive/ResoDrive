@@ -68,7 +68,7 @@ public sealed partial class RcloneMountCoordinator
                 if (entry?.MetadataPath is null)
                     return OriginalProcessUnavailable("The previous drive's cache location is missing from its recovery record.");
                 step = "verifying the rclone control endpoint and cache";
-                var stopped = await CloseVerifiedPreviousProcessAsync(owner, identity, session, entry, preflight.Token, token).ConfigureAwait(false);
+                var stopped = await CloseVerifiedPreviousProcessAsync(owner, identity, entry, preflight.Token, token).ConfigureAwait(false);
                 if (!stopped.Succeeded) return stopped;
             }
 
@@ -104,31 +104,32 @@ public sealed partial class RcloneMountCoordinator
     }
 
     private async Task<OperationResult<bool>> CloseVerifiedPreviousProcessAsync(OwnedMount owner, SafeProcessHandle identity,
-        Session? session, MountRecoveryEntry entry, CancellationToken preflight, CancellationToken token)
+        MountRecoveryEntry entry, CancellationToken preflight, CancellationToken token)
     {
         var (control, controlIssue) = await _controls.ReadAsync(owner, preflight).ConfigureAwait(false);
         if (control is null) return ExitOrIssue(identity, controlIssue!);
         var issue = await CheckPreviousControlAsync(owner, identity, control, preflight).ConfigureAwait(false);
         if (issue is not null) return ExitOrIssue(identity, issue);
 
-        var generation = session is null ? 0 : Volatile.Read(ref session.CacheGeneration);
+        var expected = GetRecordedRecoveryCachePaths(entry.MetadataPath!, _paths.Cache);
+        var proof = await _recordedCacheInspection.CheckRecoveryAsync(entry, preflight).ConfigureAwait(false);
+        if (proof is null)
+            return PreviousCacheUnverified("ResoDrive is still checking the previous drive's cache. Try recovery again once the check has finished.");
+        if (!proof.Clean)
+            return PreviousCacheUnverified("The previous drive's local cache could not be verified as clear of pending uploads.");
+        using var client = VfsStatusReader.CreateClient(owner.ProcessId);
         var observation = await VfsStatusReader.ObserveAsync(control.Address, control.User, control.Password,
-            _paths.Cache, owner.ProcessId, preflight).ConfigureAwait(false);
+            _paths.Cache, client, inspection: null, generation: 0, watcherEpoch: null, preflight,
+            verifiedMetadataPath: expected.Metadata).ConfigureAwait(false);
         if (MountOwnershipStore.HasConfirmedExit(identity, out _)) return Result.Success(false);
-        if (observation.MetadataError is not null)
-            return PreviousCacheUnverified("The previous drive has unreadable cache metadata.");
-        if (observation.Status is not { UsesDiskCache: true, MetadataPath: { } activeMetadata } status)
+        if (observation.Status is not { UsesDiskCache: true } status)
             return PreviousCacheUnverified(observation.Issue ?? "The previous drive did not return a complete disk cache status.");
         if (status.NeedsAttention)
             return PreviousCacheUnverified("The previous drive reports pending uploads or cache errors.");
-        if (GetRecordedRecoveryCachePaths(activeMetadata, _paths.Cache) != GetRecordedRecoveryCachePaths(entry.MetadataPath!, _paths.Cache))
-            return PreviousCacheUnverified("The previous drive reports a different cache location from its recovery record.");
-        if (!await RecoveryCacheIsCleanAsync(entry, preflight).ConfigureAwait(false))
-            return PreviousCacheUnverified("The previous drive's local cache could not be verified as clear of pending uploads.");
 
         issue = await CheckPreviousControlAsync(owner, identity, control, preflight).ConfigureAwait(false);
         if (issue is not null) return ExitOrIssue(identity, issue);
-        if (session is not null && generation != Volatile.Read(ref session.CacheGeneration))
+        if (!proof.IsCurrent())
             return PreviousCacheUnverified("The cache changed during recovery. Try again when this drive is idle.");
 
         // Send quit once. The connection can close before a reply arrives, so

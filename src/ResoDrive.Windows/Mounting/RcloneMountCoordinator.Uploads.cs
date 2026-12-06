@@ -7,8 +7,6 @@ public sealed partial class RcloneMountCoordinator
 {
     private static readonly TimeSpan MaximumReadinessObservationGap = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan RecoverUnavailableDriveAfter = TimeSpan.FromMinutes(2);
-    // Keep reuse inside the host's ten-second session protection horizon.
-    private static readonly TimeSpan MetadataDisplayPollInterval = TimeSpan.FromSeconds(8);
     private readonly object _healthGate = new();
     private readonly Dictionary<MountId, Task> _healthChecks = [];
     internal TimeProvider MountHealthClock { get; init; } = TimeProvider.System;
@@ -21,16 +19,23 @@ public sealed partial class RcloneMountCoordinator
         {
             if (!_definitions.ContainsKey(id)) return Result.Failure("mount.not_found", "The drive no longer exists.");
             var pending = _unverifiedOwnedWork.ContainsKey(id.Value);
+            var checking = false;
             if (_sessions.TryGetValue(id, out var session))
             {
                 var status = await ReadTransfersAsync(session, token).ConfigureAwait(false);
-                pending |= status.BlocksStop || status.Generation != Volatile.Read(ref session.CacheGeneration);
+                checking = status.OnlyWaitingForCacheScan;
+                pending |= status.BlocksStop && !checking || TransferCheckChanged(session, status);
             }
             else if (_recovery.Find(id) is { } entry)
-                pending |= !await RecoveryCacheIsCleanAsync(entry, token).ConfigureAwait(false);
+            {
+                var proof = await _recordedCacheInspection.CheckRecoveryAsync(entry, token).ConfigureAwait(false);
+                checking = proof is null || !proof.IsCurrent();
+                pending |= !checking && proof?.Clean != true;
+            }
             pending |= _snapshots.TryGetValue(id, out var snapshot) &&
                 snapshot.Lifecycle is MountLifecycle.Starting or MountLifecycle.Stopping or MountLifecycle.WaitingToRestart;
-            return pending ? Result.Failure("mount.uploads_pending", "Some files are still waiting to upload, or upload status could not be confirmed.", true) : Result.Success();
+            return pending ? Result.Failure("mount.uploads_pending", "Some files are still waiting to upload, or upload status could not be confirmed.", true)
+                : checking ? OfflineCacheInspection.Checking() : Result.Success();
         }
         finally { gate.Release(); }
     }
@@ -47,11 +52,13 @@ public sealed partial class RcloneMountCoordinator
         var sessions = _sessions.Values.ToArray();
         var statuses = await Task.WhenAll(sessions.Select(session =>
             ReadTransfersAsync(session, cancellationToken))).ConfigureAwait(false);
-        var changed = sessions.Where((session, index) => statuses[index].Generation != Volatile.Read(ref session.CacheGeneration)).Any();
-        return !_unverifiedOwnedWork.IsEmpty || pendingRecovery || changed || statuses.Any(status => status.BlocksStop) ||
+        var changed = sessions.Where((session, index) => TransferCheckChanged(session, statuses[index])).Any();
+        return !_unverifiedOwnedWork.IsEmpty || pendingRecovery == RecoveryStatus.Blocking || changed ||
+            statuses.Any(status => status.BlocksStop && !status.OnlyWaitingForCacheScan) ||
             _snapshots.Values.Any(snapshot => snapshot.Lifecycle is MountLifecycle.Starting or MountLifecycle.Stopping or MountLifecycle.WaitingToRestart)
             ? Result.Failure("mount.uploads_pending", "Files are still uploading or the cache needs attention. Close open documents, let uploads finish, then try again.", true)
-            : Result.Success();
+            : pendingRecovery == RecoveryStatus.Checking || statuses.Any(status => status.OnlyWaitingForCacheScan)
+                ? OfflineCacheInspection.Checking() : Result.Success();
     }
 
     public Task RefreshHealthAsync(CancellationToken cancellationToken = default) =>
@@ -130,7 +137,7 @@ public sealed partial class RcloneMountCoordinator
             if (session.Stopping || ProcessTermination.HasExitedOrUnavailable(session.Process))
                 return;
             var ready = await ProbeReadyAsync(session, cancellationToken).ConfigureAwait(false);
-            var transfers = await ReadTransfersAsync(session, allowCachedMetadata: true, cancellationToken).ConfigureAwait(false);
+            var transfers = await ReadTransfersAsync(session, cancellationToken).ConfigureAwait(false);
             if (session.Stopping || ProcessTermination.HasExitedOrUnavailable(session.Process))
                 return;
             var snapshot = Snapshot(session.Definition, ready && !transfers.HasCacheError ? MountLifecycle.Mounted : MountLifecycle.Degraded,
@@ -148,34 +155,36 @@ public sealed partial class RcloneMountCoordinator
         finally { gate.Release(); }
     }
 
-    private Task<MountUploadObservation> ReadTransfersAsync(Session session, CancellationToken cancellationToken) =>
-        ReadTransfersAsync(session, allowCachedMetadata: false, cancellationToken);
-
-    private async Task<MountUploadObservation> ReadTransfersAsync(Session session, bool allowCachedMetadata,
-        CancellationToken cancellationToken)
+    private async Task<MountUploadObservation> ReadTransfersAsync(Session session, CancellationToken cancellationToken)
     {
         await session.TransferGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var watching = _cacheWatcher.EnsureWatching();
+            _cacheWatcher.EnsureWatching();
+            var watcherEpoch = _cacheWatcher.ActiveEpoch;
             var generation = Volatile.Read(ref session.CacheGeneration);
             var previousTransfers = session.LastTransfers;
-            // Only the display poll may reuse a recent scan. Stop, exit and
-            // recovery still require a fresh filesystem observation.
-            var cachedMetadata = allowCachedMetadata && watching && session.MetadataSample is { } sample &&
-                sample.Generation == generation && MountHealthClock.GetElapsedTime(sample.Timestamp) < MetadataDisplayPollInterval
-                ? sample.Value : null;
             var observation = session.Control is { } control && session.ControlClient is { } client &&
                 !ProcessTermination.HasExitedOrUnavailable(session.Process)
                 ? await VfsStatusReader.ObserveAsync(control.Address, control.User, control.Password, _paths.Cache,
-                    client, cachedMetadata, cancellationToken).ConfigureAwait(false)
+                    client, session.CacheInspection, generation, watcherEpoch, cancellationToken).ConfigureAwait(false)
                 : new VfsStatusObservation(null);
             var current = observation.Status;
-            if (observation.Metadata is not { } metadataRead || current is null) session.MetadataSample = null;
-            else if (!ReferenceEquals(metadataRead, cachedMetadata))
-                session.MetadataSample = (metadataRead, generation, MountHealthClock.GetTimestamp(), current.ObservedAt);
-            else if (current is not null && session.MetadataSample is { } reused)
-                current = current with { ObservedAt = reused.ObservedAt };
+            if (current is not null) Volatile.Write(ref session.ObservedMetadataPath, current.MetadataPath);
+            if (observation.Checking)
+            {
+                // Preserve the last verified dirty count while the current
+                // observation can report only the fresh engine counters.
+                if (current is not null && previousTransfers is { Dirty: > 0 })
+                    current = current with { Dirty = previousTransfers.Dirty, BytesRemaining = null };
+                return new(current, previousTransfers, Checking: true)
+                {
+                    Generation = generation,
+                    WatcherEpoch = watcherEpoch,
+                    CacheMetadataInvalid = session.CacheMetadataInvalid,
+                    WaitingForCacheScan = watcherEpoch is not null && watcherEpoch == _cacheWatcher.ActiveEpoch,
+                };
+            }
             if (observation.MetadataError is not null) session.CacheMetadataInvalid = true;
             else if (current is not null) session.CacheMetadataInvalid = false;
             if (current is not null)
@@ -188,16 +197,22 @@ public sealed partial class RcloneMountCoordinator
                 // A changing cache prevents a safe-stop verdict, but does not erase
                 // the transfer counters just measured from the local control API.
                 if (generation != Volatile.Read(ref session.CacheGeneration) ||
-                    current.UsesDiskCache && (!watching || !_cacheWatcher.IsWatching))
+                    current.UsesDiskCache && (watcherEpoch is null || watcherEpoch != _cacheWatcher.ActiveEpoch))
                 {
-                    var changed = new MountUploadObservation(current, previousTransfers) { Generation = generation }.DuringCacheChange();
+                    var changed = new MountUploadObservation(current, previousTransfers)
+                        { Generation = generation, WatcherEpoch = watcherEpoch }.DuringCacheChange();
                     session.LastTransfers = changed.Current ?? changed.LastKnown;
                     return changed;
                 }
                 session.LastTransfers = current;
             }
             return new(current, current is null ? session.LastTransfers : previousTransfers)
-            { Generation = generation, CacheMetadataInvalid = session.CacheMetadataInvalid };
+            {
+                Generation = generation,
+                WatcherEpoch = watcherEpoch,
+                CacheScanTimestamp = observation.CacheScanTimestamp,
+                CacheMetadataInvalid = session.CacheMetadataInvalid,
+            };
         }
         finally { session.TransferGate.Release(); }
     }
@@ -210,7 +225,7 @@ public sealed partial class RcloneMountCoordinator
                 _snapshots.TryGetValue(snapshot.MountId, out var previous))
                 snapshot = snapshot with { PreviousProcessIssue = previous.PreviousProcessIssue };
 
-            if (observation.Generation != Volatile.Read(ref session.CacheGeneration))
+            if (TransferCheckChanged(session, observation))
             {
                 observation = observation.DuringCacheChange();
                 session.LastTransfers = observation.Current ?? observation.LastKnown;
@@ -233,6 +248,11 @@ public sealed partial class RcloneMountCoordinator
             Publish(snapshot.WithTransfers(observation));
         }
     }
+
+    private bool TransferCheckChanged(Session session, MountUploadObservation observation) =>
+        observation.Generation != Volatile.Read(ref session.CacheGeneration) ||
+        observation.WatcherEpoch is { } watched && watched != _cacheWatcher.ActiveEpoch ||
+        observation.CacheScanTimestamp is { } timestamp && !CacheInspectionResult<DirtyCacheStatus>.IsTimestampFresh(timestamp);
 
     private TimeSpan ObserveReadiness(Session session, bool? ready)
     {
@@ -259,7 +279,8 @@ public sealed partial class RcloneMountCoordinator
             if (session.Stopping) continue;
             lock (session.StatusGate)
             {
-                var metadata = session.LastTransfers?.MetadataPath ?? _recovery.Find(session.Definition.Id)?.MetadataPath;
+                var metadata = Volatile.Read(ref session.ObservedMetadataPath) ??
+                    session.LastTransfers?.MetadataPath ?? _recovery.Find(session.Definition.Id)?.MetadataPath;
                 if (!CacheChangeAffectsMount(metadata, changedPath, oldPath)) continue;
                 Interlocked.Increment(ref session.CacheGeneration);
                 if (_snapshots.TryGetValue(session.Definition.Id, out var snapshot))
