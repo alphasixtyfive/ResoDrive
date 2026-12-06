@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
@@ -23,6 +24,7 @@ public sealed record ApplicationUpdateDownloadProgress(long BytesReceived, long?
 public sealed partial class ApplicationUpdateService
 {
     private const long MaximumInstallerBytes = 512L * 1024 * 1024;
+    private static readonly TimeSpan ChecksumTimeout = TimeSpan.FromSeconds(45);
     private static readonly HttpClient SharedClient = CreateClient();
     private readonly HttpClient _client;
     private readonly Uri _endpoint;
@@ -66,7 +68,7 @@ public sealed partial class ApplicationUpdateService
             {
                 return Result.Failure<ApplicationUpdateCheck>(
                     "app.update_check_failed",
-                    response.StatusCode == System.Net.HttpStatusCode.NotFound
+                    response.StatusCode == HttpStatusCode.NotFound
                         ? "No published ResoDrive release is available yet."
                         : "The ResoDrive release service could not be reached.",
                     true);
@@ -85,7 +87,7 @@ public sealed partial class ApplicationUpdateService
             var downloadRoot = ProductLinks.Repository.AbsoluteUri.TrimEnd('/') +
                 $"/releases/download/v{version}/";
             var installer = updateAvailable
-                ? new Uri(downloadRoot + $"resodrive-win-x64-{version}-setup.exe")
+                ? new Uri(downloadRoot + InstallerFileName(version))
                 : null;
             var checksum = updateAvailable
                 ? new Uri(installer!.AbsoluteUri + ".sha256")
@@ -136,9 +138,7 @@ public sealed partial class ApplicationUpdateService
         }
 
         var directory = Path.GetFullPath(destinationDirectory);
-        var installerPath = Path.Combine(
-            directory,
-            $"resodrive-win-x64-{update.AvailableVersion}-setup.exe");
+        var installerPath = Path.Combine(directory, InstallerFileName(update.AvailableVersion));
         var temporaryPath = installerPath + ".download";
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromHours(2));
@@ -230,7 +230,7 @@ public sealed partial class ApplicationUpdateService
 
     private async Task<string?> DownloadChecksumAsync(Uri uri, string installerName, CancellationToken cancellationToken)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45), _timeProvider);
+        using var timeout = new CancellationTokenSource(ChecksumTimeout, _timeProvider);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
         try
         {
@@ -244,9 +244,14 @@ public sealed partial class ApplicationUpdateService
 
     private async Task<string?> ReadChecksumAsync(Uri uri, string installerName, CancellationToken cancellationToken)
     {
-        using var response = await _client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead,
-            cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode || response.Content.Headers.ContentLength is > 4096)
+        using var response = await GetChecksumResponseAsync(uri, cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            throw new HttpRequestException("The published installer checksum is unavailable. Check for updates again.",
+                null, response.StatusCode);
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException($"The installer checksum request failed (HTTP {(int)response.StatusCode}).",
+                null, response.StatusCode);
+        if (response.Content.Headers.ContentLength is > 4096)
             return null;
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken)
             .ConfigureAwait(false);
@@ -268,6 +273,25 @@ public sealed partial class ApplicationUpdateService
         var match = ChecksumLinePattern().Match(lines[0]);
         return match.Success && match.Groups[2].Value.Equals(installerName, StringComparison.Ordinal)
             ? match.Groups[1].Value : null;
+    }
+
+    private async Task<HttpResponseMessage> GetChecksumResponseAsync(Uri uri, CancellationToken token)
+    {
+        var response = await _client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+        if (response.StatusCode is not (HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests or
+            HttpStatusCode.InternalServerError or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or
+            HttpStatusCode.GatewayTimeout))
+            return response;
+
+        // The original checksum deadline covers the retry and its delay.
+        var retryAfter = response.Headers.RetryAfter;
+        var delay = retryAfter?.Delta ?? (retryAfter?.Date - _timeProvider.GetUtcNow()) ?? TimeSpan.FromMilliseconds(500);
+        if (delay >= ChecksumTimeout) return response;
+
+        response.Dispose();
+        if (delay > TimeSpan.Zero)
+            await Task.Delay(delay, _timeProvider, token).ConfigureAwait(false);
+        return await _client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
     }
 
     private static bool TryReadRelease(Uri? uri, out Version version)
@@ -292,9 +316,11 @@ public sealed partial class ApplicationUpdateService
         uri.Host.Equals(ProductLinks.Repository.Host, StringComparison.OrdinalIgnoreCase) &&
         uri.AbsolutePath.StartsWith(repositoryPath + "/", StringComparison.OrdinalIgnoreCase) &&
         uri.AbsolutePath[repositoryPath.Length..].Equals(
-            $"/releases/download/v{version}/resodrive-win-x64-{version}-setup.exe" + (checksum ? ".sha256" : string.Empty),
+            $"/releases/download/v{version}/{InstallerFileName(version)}" + (checksum ? ".sha256" : string.Empty),
             StringComparison.Ordinal);
     }
+
+    private static string InstallerFileName(string version) => $"resodrive-win-x64-{version}-setup.exe";
 
     private static bool TryVersion(string? value, out Version version)
     {

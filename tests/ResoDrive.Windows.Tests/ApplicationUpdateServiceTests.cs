@@ -84,6 +84,66 @@ public sealed class ApplicationUpdateServiceTests
         finally { if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true); }
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound, 1, "Check for updates again")]
+    [InlineData(HttpStatusCode.ServiceUnavailable, 2, "HTTP 503")]
+    public async Task UnavailableChecksumIsReportedAsARequestFailure(
+        HttpStatusCode status, int expectedRequests, string expectedMessage)
+    {
+        const string filename = "resodrive-win-x64-0.3.60-setup.exe";
+        var installer = new Uri(ProductLinks.Repository.AbsoluteUri + "/releases/download/v0.3.60/" + filename);
+        var checksum = new Uri(installer.AbsoluteUri + ".sha256");
+        using var handler = new RoutingHandler(new Dictionary<string, byte[]>(), status, status);
+        using var client = new HttpClient(handler);
+        var service = new ApplicationUpdateService(client, ProductLinks.LatestRelease);
+        var update = new ApplicationUpdateCheck("0.3.58", "0.3.60", true, ProductLinks.LatestRelease, installer, checksum);
+        var directory = Path.Combine(Path.GetTempPath(), "resodrive-checksum-http-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var result = await service.DownloadInstallerAsync(update, directory);
+
+            Assert.False(result.Succeeded);
+            Assert.Equal("app.update_download_failed", result.Error?.Code);
+            Assert.True(result.Error?.IsTransient);
+            Assert.Contains(expectedMessage, result.Error!.Message, StringComparison.Ordinal);
+            Assert.Equal(expectedRequests, handler.ChecksumRequests);
+            Assert.Equal(0, handler.InstallerRequests);
+            Assert.Empty(Directory.EnumerateFiles(directory));
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    public async Task DownloadInstallerAsyncRecoversFromATemporaryChecksumResponse(HttpStatusCode status)
+    {
+        const string filename = "resodrive-win-x64-0.3.60-setup.exe";
+        var installer = new Uri(ProductLinks.Repository.AbsoluteUri + "/releases/download/v0.3.60/" + filename);
+        var checksum = new Uri(installer.AbsoluteUri + ".sha256");
+        var payload = Encoding.UTF8.GetBytes("verified installer");
+        var hash = Convert.ToHexString(SHA256.HashData(payload));
+        using var handler = new RoutingHandler(new Dictionary<string, byte[]>
+        {
+            [installer.AbsoluteUri] = payload,
+            [checksum.AbsoluteUri] = Encoding.ASCII.GetBytes(hash + "  " + filename),
+        }, status);
+        using var client = new HttpClient(handler);
+        var service = new ApplicationUpdateService(client, ProductLinks.LatestRelease);
+        var update = new ApplicationUpdateCheck("0.3.58", "0.3.60", true, ProductLinks.LatestRelease, installer, checksum);
+        var directory = Path.Combine(Path.GetTempPath(), "resodrive-checksum-retry-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var result = await service.DownloadInstallerAsync(update, directory);
+
+            Assert.True(result.Succeeded, result.Error?.Message);
+            Assert.Equal(hash, result.Value!.Sha256);
+            Assert.Equal(2, handler.ChecksumRequests);
+            Assert.Equal(1, handler.InstallerRequests);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
     [Fact]
     public async Task CheckAsync_ReportsNewerStableRelease()
     {
@@ -343,13 +403,33 @@ public sealed class ApplicationUpdateServiceTests
         }
     }
 
-    private sealed class RoutingHandler(IReadOnlyDictionary<string, byte[]> responses) : HttpMessageHandler
+    private sealed class RoutingHandler(
+        IReadOnlyDictionary<string, byte[]> responses, params HttpStatusCode[] checksumFailures) : HttpMessageHandler
     {
+        private readonly Queue<HttpStatusCode> _checksumFailures = new(checksumFailures);
+
+        public int ChecksumRequests { get; private set; }
+        public int InstallerRequests { get; private set; }
+
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
             var key = request.RequestUri?.AbsoluteUri ?? string.Empty;
+            if (key.EndsWith(".sha256", StringComparison.Ordinal))
+            {
+                ChecksumRequests++;
+                if (_checksumFailures.TryDequeue(out var failure))
+                {
+                    var response = new HttpResponseMessage(failure) { RequestMessage = request };
+                    response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.Zero);
+                    return Task.FromResult(response);
+                }
+            }
+            else
+            {
+                InstallerRequests++;
+            }
             return Task.FromResult(responses.TryGetValue(key, out var content)
                 ? new HttpResponseMessage(HttpStatusCode.OK)
                 {

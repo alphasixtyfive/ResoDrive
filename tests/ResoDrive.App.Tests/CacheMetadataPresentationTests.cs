@@ -59,6 +59,25 @@ public sealed class CacheMetadataPresentationTests
         Assert.Equal(Visibility.Visible, row.ErrorVisibility);
     }
 
+    [Fact]
+    public void MetadataWarningDoesNotHideThePreviousProcessFailure()
+    {
+        var id = Guid.NewGuid();
+        const string processIssue = "Windows could not query the previous process (Windows error 5).";
+        var status = new HostMountStatus(id, "Degraded", "Drive is not responding", UploadStatusStale: true)
+        {
+            CacheMetadataInvalid = true,
+            CacheRecoverySuggested = true,
+        };
+        var row = new MountRow(new MountSettings { Id = id, DisplayName = "Disposable drive", RemoteName = "remote" }, status);
+
+        row.ApplyStatus(status with { PreviousProcessIssue = processIssue });
+
+        Assert.True(row.CanRecoverCacheAndMount);
+        Assert.Equal("Cache metadata needs attention", row.UploadActivityText);
+        Assert.Equal(processIssue, row.ErrorDetail);
+    }
+
     [Theory]
     [InlineData("Failed", true, true, true)]
     [InlineData("Stopped", true, true, true)]
