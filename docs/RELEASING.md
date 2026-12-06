@@ -152,7 +152,7 @@ executables, MSI, and setup bundle before release publication. Never place a sig
 or password in the repository; use GitHub environment secrets or an external
 key-signing service.
 
-### Signing route reviewed on 13 November 2026
+### Signing options
 
 Signed packages can continue to use GitHub Releases and the existing updater.
 SHA-256 sidecars must describe the final signed files. Signing identifies the
@@ -160,14 +160,8 @@ publisher; it does not change this project's MIT licence or guarantee acceptance
 under every organization's application-control policy. SmartScreen reputation is
 separate from signature trust. See [Microsoft's signing options](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options).
 
-[SignPath Foundation](https://signpath.org/) is the proposed free route for this
-public open-source project. The application was submitted on 13 November 2026;
-approval is pending and no signing integration is active. Its certificate identifies the
-Foundation as publisher. Review its [eligibility and project requirements](https://signpath.org/terms),
-including MFA, release approval and a public signing policy. Do not claim their
-sponsorship before approval. The maintainer installed the SignPath GitHub App
-on 13 November 2026, including access to this repository. The application contact
-was supplied directly to SignPath and is not stored in the repository.
+[SignPath Foundation](https://signpath.org/) declined the application submitted
+on 13 November 2026, citing project reputation and GitHub stars.
 
 Information supplied in the [application](https://signpath.org/apply):
 
@@ -186,8 +180,7 @@ Information supplied in the [application](https://signpath.org/apply):
   private deployment bootstrapper is excluded. Upstream rclone is downloaded
   separately and must not be re-signed as this project's own code.
 - Proposed release approver: the repository owner; external contributor changes
-  require maintainer review. Confirm SignPath's required MFA and approval settings
-  when the Foundation enables the project.
+  require maintainer review.
 
 ### Required packaging order
 
@@ -213,9 +206,11 @@ Test the transition on the affected machine with its existing policy enabled.
 Also inspect the separately downloaded rclone executable: signing ResoDrive does
 not confer trust on a different executable.
 
-Store signing is free for Store-distributed MSIX packages, but Microsoft does not
-re-sign an existing EXE/MSI submission. Changing this application's distribution
-and update model to MSIX is a separate project. Azure Artifact Signing is a paid
-alternative, with individual eligibility currently limited to the US and Canada;
-eligible UK organizations have a separate route. These options and limits are
-documented in Microsoft's signing-options page above.
+Microsoft signs MSIX packages submitted to the Store at no charge. Store
+submissions that use the existing EXE/MSI require a publisher-provided
+signature. A Store build would use Store updates and need separate provisioning
+for the WinFsp driver. See [Microsoft's MSIX compatibility guidance](https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-prepare).
+
+For managed PCs, IT can distribute trust for a dedicated internal signing
+certificate through the organization's existing policy. This trust applies on
+the managed devices where IT deploys it. See [Microsoft's signing options](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options).
