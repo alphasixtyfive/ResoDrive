@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.63] (6 December 2026)
+
+* Protect cached files with missing upload metadata and keep healthy drives available when another drive has cache trouble.
+* Recheck metadata that rclone is rewriting before reporting damage.
+* Sign the app and installer with the ResoDrive internal certificate for managed Windows PCs.
+
 ## [0.3.62] (6 December 2026)
 
 * Check large caches for pending uploads so clean drives can disconnect and the app can exit or update.
