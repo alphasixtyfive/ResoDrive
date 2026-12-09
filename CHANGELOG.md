@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.64] (9 December 2026)
+
+* Fix dropdown menus that could open invisibly, including the profile and storage type choices in Add drive.
+
 ## [0.3.63] (6 December 2026)
 
 * Protect cached files with missing upload metadata and keep healthy drives available when another drive has cache trouble.

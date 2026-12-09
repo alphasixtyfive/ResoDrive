@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Threading;
 using ResoDrive.Core.Contracts;
 using ResoDrive.Core.Results;
@@ -21,8 +22,77 @@ internal static class SetupWindowInitializationTests
             VerifyDelayedInitialization(closeBeforeCompletion: true);
             VerifyProfileDrivePreference();
             VerifyProfileSelectionBoundary();
+            VerifyManualProfileChoice();
         }
         finally { SynchronizationContext.SetSynchronizationContext(previous); }
+    }
+
+    private static void VerifyManualProfileChoice()
+    {
+        var paths = new ApplicationPaths(Directory.CreateTempSubdirectory("resodrive-manual-setup-").FullName);
+        File.WriteAllText(paths.ProfilesFile, """
+            {
+              "schemaVersion": 2,
+              "profiles": [{
+                "id": "default",
+                "displayName": "Default",
+                "description": "Test profile",
+                "defaultRemoteName": "Files",
+                "connection": {
+                  "type": "webdav",
+                  "baseUrl": "https://nextcloud.example.test/",
+                  "pathTemplate": "/remote.php/dav/files/{username}",
+                  "vendor": "nextcloud"
+                }
+              }]
+            }
+            """);
+        var refresh = new WinFspStatusRefresh(_ => Task.FromResult(Result.Success(new PrerequisiteStatus(true, "2.1"))));
+        var window = new SetupWindow(paths, false, null, null, refresh);
+        try
+        {
+            window.Show();
+            var profiles = Control<ComboBox>(window, "ProfileCombo");
+            Until(() => profiles.IsEnabled && profiles.Items.Count == 2);
+            window.UpdateLayout();
+            var type = Control<ComboBox>(window, "ConnectionTypeBox");
+            Assert.Equal(0, profiles.SelectedIndex);
+            Assert.False(type.IsEnabled);
+
+            profiles.IsDropDownOpen = true;
+            var popup = Assert.IsType<Popup>(profiles.Template.FindName("PART_Popup", profiles));
+            Until(() => PresentationSource.FromVisual(popup.Child) is not null);
+            Assert.False(popup.AllowsTransparency);
+            profiles.SelectedIndex = 1;
+            profiles.IsDropDownOpen = false;
+            Assert.True(type.IsEnabled);
+
+            var server = Control<TextBox>(window, "ServerBox");
+            Assert.False(server.IsReadOnly);
+            type.SelectedItem = "WebDAV";
+            var drives = Control<ComboBox>(window, "DriveBox");
+            drives.SelectedIndex = 0;
+            Assert.False(window.TryPrepareSetup(out _, out _));
+            Assert.Contains("HTTPS server address", Control<TextBlock>(window, "StatusText").Text, StringComparison.Ordinal);
+            server.Text = "https://webdav.example.test/dav/";
+            Control<TextBox>(window, "UsernameBox").Text = "fixture-user";
+            Control<PasswordBox>(window, "PasswordBox").Password = "fixture-password";
+            Control<TextBox>(window, "DisplayNameBox").Text = "Manual Files";
+            Assert.True(window.TryPrepareSetup(out var catalog, out var request));
+            Assert.Equal("manual", request.ProfileId);
+            var connection = Assert.IsType<WebDavConnectionDefinition>(Assert.Single(catalog.Profiles).Connection);
+            Assert.Equal(WebDavVendor.Other, connection.Vendor);
+            Assert.Equal("https://webdav.example.test/", connection.BaseUrl.AbsoluteUri);
+            Assert.Equal("/dav/", connection.PathTemplate);
+            Assert.Null(window.Result);
+            Assert.False(File.Exists(paths.SettingsFile));
+        }
+        finally
+        {
+            window.Close();
+            File.Delete(paths.ProfilesFile);
+            Directory.Delete(paths.Root);
+        }
     }
 
     private static void VerifyProfileDrivePreference()
