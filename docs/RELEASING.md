@@ -33,7 +33,8 @@ public repository before publishing.
    implementation jargon; keep those in engineering records. Do not claim fixes
    or signing that have not been verified.
 3. Run `./build.ps1` on Windows and smoke-test the setup executable, portable
-   package, and MSI. Complete the UAC upgrade checks below before publishing.
+   package, and MSI. Complete the [Add drive dropdown check](UI-INPUT-VALIDATION.md#required-verification)
+   and the UAC upgrade checks below before publishing.
    Verify that Setup leaves one visible, removable MSI entry and no retained
    bundle entry. Cover both a previous direct-MSI installation and an older
    Setup-owned installation: reject the latter's MSI-only upgrade before

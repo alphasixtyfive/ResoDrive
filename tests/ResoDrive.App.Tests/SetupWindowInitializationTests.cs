@@ -1,7 +1,11 @@
 using System.Reflection;
 using System.Windows;
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Threading;
 using ResoDrive.Core.Contracts;
 using ResoDrive.Core.Results;
@@ -44,32 +48,51 @@ internal static class SetupWindowInitializationTests
                   "pathTemplate": "/remote.php/dav/files/{username}",
                   "vendor": "nextcloud"
                 }
+              }, {
+                "id": "vessel",
+                "displayName": "Vessel",
+                "description": "Secondary test profile",
+                "defaultRemoteName": "Vessel",
+                "connection": {
+                  "type": "webdav",
+                  "baseUrl": "https://vessel.example.test/",
+                  "pathTemplate": "/remote.php/dav/files/{username}",
+                  "vendor": "nextcloud"
+                }
               }]
             }
             """);
         var refresh = new WinFspStatusRefresh(_ => Task.FromResult(Result.Success(new PrerequisiteStatus(true, "2.1"))));
         var window = new SetupWindow(paths, false, null, null, refresh);
+        var previousRenderMode = RenderOptions.ProcessRenderMode;
         try
         {
+            RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
             window.Show();
             var profiles = Control<ComboBox>(window, "ProfileCombo");
-            Until(() => profiles.IsEnabled && profiles.Items.Count == 2);
+            Until(() => profiles.IsEnabled && profiles.Items.Count == 3);
             window.UpdateLayout();
             var type = Control<ComboBox>(window, "ConnectionTypeBox");
             Assert.Equal(0, profiles.SelectedIndex);
             Assert.False(type.IsEnabled);
 
-            profiles.IsDropDownOpen = true;
-            var popup = Assert.IsType<Popup>(profiles.Template.FindName("PART_Popup", profiles));
-            Until(() => PresentationSource.FromVisual(popup.Child) is not null);
-            Assert.False(popup.AllowsTransparency);
-            profiles.SelectedIndex = 1;
-            profiles.IsDropDownOpen = false;
+            ChooseDropdownItem(profiles, 1);
+            Assert.False(type.IsEnabled);
+            ChooseDropdownItem(profiles, 2);
             Assert.True(type.IsEnabled);
 
             var server = Control<TextBox>(window, "ServerBox");
+            var serverLabel = Control<TextBlock>(window, "ServerLabel");
             Assert.False(server.IsReadOnly);
-            type.SelectedItem = "WebDAV";
+            Assert.Equal(["Nextcloud", "WebDAV", "SFTP"], type.Items.Cast<string>());
+            ChooseDropdownItem(type, 2);
+            Assert.Equal("Server address", serverLabel.Text);
+            Assert.True(Control<TextBox>(window, "PortBox").IsVisible);
+            ChooseDropdownItem(type, 0);
+            Assert.Equal("App password", Control<TextBlock>(window, "PasswordLabel").Text);
+            ChooseDropdownItem(type, 1);
+            Assert.Equal("WebDAV URL", serverLabel.Text);
+            Assert.False(Control<TextBox>(window, "PortBox").IsVisible);
             var drives = Control<ComboBox>(window, "DriveBox");
             drives.SelectedIndex = 0;
             Assert.False(window.TryPrepareSetup(out _, out _));
@@ -90,9 +113,38 @@ internal static class SetupWindowInitializationTests
         finally
         {
             window.Close();
+            RenderOptions.ProcessRenderMode = previousRenderMode;
             File.Delete(paths.ProfilesFile);
             Directory.Delete(paths.Root);
         }
+    }
+
+    private static void ChooseDropdownItem(ComboBox combo, int index)
+    {
+        combo.ApplyTemplate();
+        var peer = Assert.IsType<ComboBoxAutomationPeer>(UIElementAutomationPeer.CreatePeerForElement(combo));
+        var expand = Assert.IsAssignableFrom<IExpandCollapseProvider>(peer.GetPattern(PatternInterface.ExpandCollapse));
+        expand.Expand();
+        try
+        {
+            var popup = Assert.IsType<Popup>(combo.Template.FindName("PART_Popup", combo));
+            var content = Assert.IsAssignableFrom<FrameworkElement>(popup.Child);
+            Until(() => PresentationSource.FromVisual(content) is HwndSource && content.ActualHeight > 0);
+            Assert.False(popup.AllowsTransparency);
+            Assert.True(content.IsVisible);
+            var item = Assert.IsType<ComboBoxItem>(combo.ItemContainerGenerator.ContainerFromIndex(index));
+            Assert.True(item.IsVisible && item.IsEnabled);
+            var center = item.TranslatePoint(new Point(item.ActualWidth / 2, item.ActualHeight / 2), content);
+            var hit = Assert.IsAssignableFrom<DependencyObject>(content.InputHitTest(center));
+            Assert.True(item == hit || item.IsAncestorOf(hit));
+            var choices = peer.GetChildren()!
+                .Select(child => child.GetPattern(PatternInterface.SelectionItem))
+                .OfType<ISelectionItemProvider>().ToArray();
+            Assert.Equal(combo.Items.Count, choices.Length);
+            choices[index].Select();
+            Assert.Equal(index, combo.SelectedIndex);
+        }
+        finally { expand.Collapse(); }
     }
 
     private static void VerifyProfileDrivePreference()

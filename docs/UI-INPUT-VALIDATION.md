@@ -118,6 +118,15 @@ alignment, wrapping, disabled appearance, scrolling, keyboard focus, and the
 positions of Cancel and Save. A mockup, XML assertion, or passing parser test is
 not a substitute for this visual check. Record which checks actually ran.
 
+For every desktop release, open the **Profile** menu in the packaged Add drive
+dialog on a machine with a profile configured. Select **Manual**, then open
+**Type** and select **Nextcloud**, **WebDAV**, and **SFTP**. Check that each menu
+paints its choices and responds to the mouse and keyboard. Check that a preset
+profile still locks the type and that Manual enables it. Repeat the interaction
+for any shared dropdown template changed in the release. CI exercises the
+compiled Add drive menus with software rendering and validates a Manual setup
+request without provisioning a drive.
+
 Check every sidebar icon together, including selected items and the compact
 sidebar. Center the visible icon in a consistent box; centering an icon
 font's line box does not establish visible alignment. Verify icon centers, label
