@@ -178,7 +178,7 @@ public sealed class WorkerQueueTests
             for (var index = 0; index < 2; index++)
             {
                 var signal = entered[index];
-                fixture.Queue("mount:" + Guid.NewGuid().ToString("N"), async token =>
+                fixture.Queue(new(Guid.NewGuid()), async token =>
                 {
                     signal.TrySetResult();
                     await release.Task.WaitAsync(token);
@@ -262,10 +262,10 @@ public sealed class WorkerQueueTests
     }
 
     [Theory]
-    [InlineData("sync:", "mount:")]
-    [InlineData("mount:", "sync:")]
-    [InlineData("mount:", "mount:")]
-    public async Task LongOperationsCannotStarveAnIndependentDrive(string occupied, string independent)
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task LongOperationsCannotStarveAnIndependentDrive(bool occupiedBySync, bool independentIsSync)
     {
         await using var fixture = new Fixture();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -275,7 +275,7 @@ public sealed class WorkerQueueTests
             for (var index = 0; index < 2; index++)
             {
                 var entered = started[index];
-                Assert.True(fixture.Queue(occupied + Guid.NewGuid().ToString("N"), async token =>
+                Assert.True(fixture.Queue(new(Guid.NewGuid(), occupiedBySync), async token =>
                 {
                     entered.TrySetResult();
                     await release.Task.WaitAsync(token);
@@ -284,7 +284,7 @@ public sealed class WorkerQueueTests
             }
             await Task.WhenAll(started.Select(signal => signal.Task)).WaitAsync(TimeSpan.FromSeconds(5));
             var completed = Signal();
-            Assert.True(fixture.Queue(independent + Guid.NewGuid().ToString("N"), _ =>
+            Assert.True(fixture.Queue(new(Guid.NewGuid(), independentIsSync), _ =>
             {
                 completed.TrySetResult();
                 return Task.FromResult(Result.Success());
@@ -307,12 +307,12 @@ public sealed class WorkerQueueTests
         if (failure == "cancel") cancellation.Cancel();
         var ran = false;
         fixture.Mounts.MarkPending(fixture.Definition.Id, false);
-        Assert.True(fixture.Queue($"mount:{fixture.Definition.Id.Value:N}", _ =>
+        Assert.True(fixture.Queue(new(fixture.Definition.Id.Value), _ =>
         {
             ran = true;
             return failure == "exception" ? throw new InvalidOperationException("fixture failure")
                 : Task.FromResult(Result.Failure("fixture.failed", "The drive could not start."));
-        }, cancellation.Token));
+        }, token: cancellation.Token));
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         while (fixture.Mounts.GetSnapshots().Single().Lifecycle == MountLifecycle.Starting)
             await Task.Delay(10, deadline.Token);
@@ -324,6 +324,21 @@ public sealed class WorkerQueueTests
         var row = new MountRow(MountDefinitionMapper.ToSettings(fixture.Definition), HostProtocol.ToStatus(snapshot));
         Assert.True(row.CanAct);
         Assert.Equal("Retry", row.ActionText);
+    }
+
+    [Fact]
+    public async Task FailedQueueNotificationDoesNotStrandTheOperation()
+    {
+        await using var fixture = new Fixture();
+        var key = new HostOperationKey(fixture.Definition.Id.Value);
+        var error = new InvalidOperationException("Queue notification failed");
+
+        var failure = Assert.Throws<TargetInvocationException>(() => fixture.Queue(key,
+            _ => Task.FromResult(Result.Success()), onQueued: () => throw error));
+
+        Assert.Same(error, failure.InnerException);
+        Assert.False(fixture.HasMountOperation);
+        Assert.True(fixture.Queue(key, _ => Task.FromResult(Result.Success())));
     }
 
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -381,7 +396,7 @@ public sealed class WorkerQueueTests
             Assert.True((await Mounts.StartAsync(Definition.Id)).Succeeded);
             Assert.Equal(MountLifecycle.WaitingForConnection, Assert.Single(Mounts.GetSnapshots()).Lifecycle);
         }
-        internal bool HasMountOperation => Operations.ContainsKey($"mount:{Definition.Id.Value:N}");
+        internal bool HasMountOperation => Operations.ContainsKey(new(Definition.Id.Value));
         internal void RemoveEngine() => File.Delete(_paths.RcloneExecutable);
         internal void MakeRetryDue() => Mounts.NotifyNetworkChanged();
         internal void SetStartingSnapshot()
@@ -405,18 +420,17 @@ public sealed class WorkerQueueTests
         internal Task RunRelatedWorkAsync(IReadOnlyList<Func<CancellationToken, Task>> work) =>
             (Task)typeof(Worker).GetMethod("RunRelatedWorkAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
                 .Invoke(_worker, [work, CancellationToken.None])!;
-        private ConcurrentDictionary<string, CancellationTokenSource> Operations =>
-            (ConcurrentDictionary<string, CancellationTokenSource>)typeof(Worker)
+        private ConcurrentDictionary<HostOperationKey, HostOperation> Operations =>
+            (ConcurrentDictionary<HostOperationKey, HostOperation>)typeof(Worker)
                 .GetField("_operations", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(_worker)!;
-        internal bool Queue(string key, Func<CancellationToken, Task<OperationResult>> action, CancellationToken token = default) =>
+        internal bool Queue(HostOperationKey key, Func<CancellationToken, Task<OperationResult>> action,
+            Action? onQueued = null, CancellationToken token = default) =>
             (bool)typeof(Worker).GetMethod("Queue", BindingFlags.Instance | BindingFlags.NonPublic)!
-                .Invoke(_worker, [key, action, token, null, null])!;
+                .Invoke(_worker, [key, action, token, onQueued, null, false])!;
         public async ValueTask DisposeAsync()
         {
-            var operations = (ConcurrentDictionary<string, CancellationTokenSource>)typeof(Worker)
-                .GetField("_operations", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(_worker)!;
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            while (!operations.IsEmpty) await Task.Delay(10, deadline.Token);
+            while (!Operations.IsEmpty) await Task.Delay(10, deadline.Token);
             await Mounts.DisposeAsync();
             _worker.Dispose();
             _wipe.Dispose();

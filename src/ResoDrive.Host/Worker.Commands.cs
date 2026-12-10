@@ -104,7 +104,7 @@ public sealed partial class Worker
                 try { await _cacheRecoveryResults.SaveAsync(id, completed, token).ConfigureAwait(false); }
                 catch (OperationCanceledException) { }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-                { LogOperationException(_logger, MountKey(id), exception); }
+                { LogOperationException(_logger, MountKey(id).ToString(), exception); }
                 _cacheRecoveries[id] = completed;
                 archiveCompletion?.TrySetResult(result.Succeeded ? Status() : Response(result));
             });
@@ -135,7 +135,7 @@ public sealed partial class Worker
         RcloneMountCoordinator coordinator, CancellationToken token)
     {
         var key = MountKey(mountId);
-        var stoppingConnectionWait = _connectionRetryOperations.ContainsKey(key) ||
+        var stoppingConnectionWait = (_operations.TryGetValue(key, out var operation) && operation.IsConnectionRetry) ||
             coordinator.GetSnapshots().Any(snapshot => snapshot.MountId == mountId &&
                 snapshot.Lifecycle == MountLifecycle.WaitingForConnection);
 

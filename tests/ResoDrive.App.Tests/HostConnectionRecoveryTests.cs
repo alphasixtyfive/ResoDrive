@@ -81,4 +81,20 @@ public sealed class HostConnectionRecoveryTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connecting);
         Assert.Equal(1, probes);
     }
+
+    [Fact]
+    public async Task AHostIdentityConflictEndsStartupProbing()
+    {
+        using var recovery = new HostConnectionRecovery(CancellationToken.None);
+        var responses = new Queue<HostResponse>([
+            new(false, "host.unavailable", "Host unavailable"),
+            new(false, "host.response_timeout", "Still starting"),
+            new(false, "host.different_installation", "Another installation is managing this account.")
+        ]);
+
+        var result = await recovery.EnsureAsync((_, _) => Task.FromResult(responses.Dequeue()), () => null);
+
+        Assert.Equal("host.different_installation", result.ErrorCode);
+        Assert.Empty(responses);
+    }
 }

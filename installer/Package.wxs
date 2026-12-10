@@ -75,6 +75,8 @@
     />
     <Launch Condition="RDRIVE_DISABLE_CET = &quot;0&quot; OR RDRIVE_DISABLE_CET = &quot;1&quot;"
       Message="The CET compatibility setting is invalid. Use RDRIVE_DISABLE_CET=0 or 1, or repair the installation." />
+    <Launch Condition="NOT RollbackDisabled AND DISABLEROLLBACK &lt;&gt; &quot;1&quot;"
+      Message="ResoDrive requires Windows Installer rollback to install, repair, or remove safely. Ask your administrator to enable rollback, then try again." />
     <Launch
       Condition="Installed OR NOT WIX_UPGRADE_DETECTED OR RDRIVE_FROM_SETUP = &quot;1&quot; OR (RDRIVE_PREVIOUS_SYSTEM_COMPONENT &lt;&gt; &quot;#1&quot; AND NOT (WIX_UPGRADE_DETECTED &gt;&lt; &quot;;&quot;))"
       Message="Use ResoDrive-Setup.exe to update this installation. Setup will replace its older installer entry and preserve your settings."
@@ -217,11 +219,12 @@
         Condition="WIX_UPGRADE_DETECTED AND NOT Installed AND RDRIVE_DIRECTORY_LAYOUT &lt;&gt; &quot;ResoDrive-v1&quot;" />
       <Custom Action="ApplyInstallationDirectoryMigration" After="InstallFiles"
         Condition="WIX_UPGRADE_DETECTED AND NOT Installed AND RDRIVE_DIRECTORY_LAYOUT &lt;&gt; &quot;ResoDrive-v1&quot;" />
-      <Custom Action="CommitInstallationDirectoryMigration" After="ApplyInstallationDirectoryMigration"
-        Condition="WIX_UPGRADE_DETECTED AND NOT Installed AND RDRIVE_DIRECTORY_LAYOUT &lt;&gt; &quot;ResoDrive-v1&quot;" />
       <Custom Action="RollbackCetPolicy" Before="RemoveCetPolicy" Condition="NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="ConfigureCetPolicy" After="ApplyInstallationDirectoryMigration" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
       <Custom Action="CommitCetPolicy" After="ConfigureCetPolicy" Condition="NOT UPGRADINGPRODUCTCODE" />
+      <!-- Keep the migration reversible until the checked CET commit succeeds. -->
+      <Custom Action="CommitInstallationDirectoryMigration" After="CommitCetPolicy"
+        Condition="WIX_UPGRADE_DETECTED AND NOT Installed AND RDRIVE_DIRECTORY_LAYOUT &lt;&gt; &quot;ResoDrive-v1&quot;" />
       <Custom Action="RemoveCetPolicy" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
 

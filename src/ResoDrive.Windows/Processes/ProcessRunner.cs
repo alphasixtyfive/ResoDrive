@@ -163,25 +163,23 @@ public static class ProcessRunner
         TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
         TaskScheduler.Default);
 
-    private static async Task<string> ReadBoundedAsync(
+    private static Task ReadBoundedAsync(
         StreamReader reader,
         Action<string>? lineReceived,
         OutputCapture capture,
-        CancellationToken cancellationToken)
-    {
-        if (lineReceived is null)
-        {
-            return await ReadBoundedAsync(reader, capture, cancellationToken).ConfigureAwait(false);
-        }
-
-        return await ReadBoundedLinesAsync(reader, lineReceived, capture, cancellationToken).ConfigureAwait(false);
-    }
+        CancellationToken cancellationToken) => lineReceived is null
+            ? ReadBoundedAsync(reader, capture, cancellationToken)
+            : ReadBoundedLinesAsync(reader, lineReceived, capture, cancellationToken);
 
     internal static async Task<string> ReadBoundedLinesAsync(StreamReader reader, Action<string> lineReceived,
-        CancellationToken cancellationToken) =>
-        await ReadBoundedLinesAsync(reader, lineReceived, new OutputCapture(), cancellationToken).ConfigureAwait(false);
+        CancellationToken cancellationToken)
+    {
+        var capture = new OutputCapture();
+        await ReadBoundedLinesAsync(reader, lineReceived, capture, cancellationToken).ConfigureAwait(false);
+        return capture.ToString();
+    }
 
-    private static async Task<string> ReadBoundedLinesAsync(StreamReader reader, Action<string> lineReceived,
+    private static async Task ReadBoundedLinesAsync(StreamReader reader, Action<string> lineReceived,
         OutputCapture result, CancellationToken cancellationToken)
     {
         var buffer = new char[4096];
@@ -207,7 +205,6 @@ public static class ProcessRunner
             }
         }
         if (pending.Length > 0 || truncated) EmitLine();
-        return result.ToString();
 
         void EmitLine()
         {
@@ -225,7 +222,7 @@ public static class ProcessRunner
         }
     }
 
-    private static async Task<string> ReadBoundedAsync(StreamReader reader, OutputCapture result,
+    private static async Task ReadBoundedAsync(StreamReader reader, OutputCapture result,
         CancellationToken cancellationToken)
     {
         var buffer = new char[4096];
@@ -234,7 +231,7 @@ public static class ProcessRunner
             var count = await reader.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
             if (count == 0)
             {
-                return result.ToString();
+                return;
             }
 
             result.Append(buffer.AsSpan(0, count));

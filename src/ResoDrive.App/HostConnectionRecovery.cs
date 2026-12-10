@@ -28,6 +28,9 @@ internal sealed class HostConnectionRecovery(CancellationToken lifetime, TimePro
 
     internal void ResetRecoveryBackoff() => _retryDelay = TimeSpan.Zero;
 
+    internal static bool IsTransientFailure(HostResponse response) =>
+        response.ErrorCode is "host.unavailable" or "host.connection_lost" or "host.response_timeout";
+
     public void Suspend()
     {
         IsSuspended = true;
@@ -61,7 +64,7 @@ internal sealed class HostConnectionRecovery(CancellationToken lifetime, TimePro
             await Task.Delay(350, token);
             response = await probe(TimeSpan.FromMilliseconds(750), token);
             token.ThrowIfCancellationRequested();
-            if (response.Succeeded) return response;
+            if (response.Succeeded || !IsTransientFailure(response)) return response;
         }
         return response;
     }

@@ -230,9 +230,9 @@ public sealed class WorkerSessionProtectionTests
 
         public void RepresentQueuedConnectionProbe()
         {
-            var operations = (ConcurrentDictionary<string, CancellationTokenSource>)typeof(Worker)
+            var operations = (ConcurrentDictionary<HostOperationKey, HostOperation>)typeof(Worker)
                 .GetField("_operations", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(_worker)!;
-            Assert.True(operations.TryAdd($"mount:{Mount.Id.Value:N}", new CancellationTokenSource()));
+            Assert.True(operations.TryAdd(new(Mount.Id.Value), new(new CancellationTokenSource())));
         }
 
         private void SetWorkerField(string name, object? value) =>

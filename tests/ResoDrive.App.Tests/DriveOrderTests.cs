@@ -93,9 +93,10 @@ public sealed class DriveOrderTests
             Assert.Equal("C,A,B", string.Join(',', reloaded.Value!.Mounts.Select(mount => mount.DisplayName)));
             Assert.Equal(initial.Revision + 1, reloaded.Value.Revision);
             Assert.False(reloaded.Value.Mounts[2].Enabled);
-            var analysis = DefinitionWorkConflict.Analyze(initial.Mounts, reloaded.Value.Mounts,
+            var changes = new DefinitionWorkConflict(initial.Mounts, reloaded.Value.Mounts);
+            var analysis = changes.FindActiveWork(
                 initial.Mounts.Select(mount => mount.Id), initial.Mounts.SelectMany(mount => mount.SyncJobs).Select(job => job.Id), []);
-            Assert.Empty(analysis.ChangedMountIds);
+            Assert.True(changes.SettingsChanged);
             Assert.Empty(analysis.ActiveChangedMountIds);
             Assert.False(analysis.HasBlockingWork);
         }

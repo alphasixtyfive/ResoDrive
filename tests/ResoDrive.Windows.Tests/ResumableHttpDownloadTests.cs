@@ -103,6 +103,87 @@ public sealed class ResumableHttpDownloadTests
         }
     }
 
+    [Theory]
+    [InlineData("items 3-5/6", 3)]
+    [InlineData("bytes 3-5/6", 2)]
+    [InlineData("bytes 3-5/*", long.MaxValue)]
+    public async Task InvalidRangeMetadataLeavesTheExistingPartialFileIntact(string range, long contentLength)
+    {
+        using var directory = new TemporaryDirectory();
+        var prefix = new byte[] { 1, 2, 3 };
+        await File.WriteAllBytesAsync(directory.Destination, prefix);
+        using var client = new HttpClient(new ResponseHandler(_ =>
+        {
+            var content = new ByteArrayContent([4, 5, 6]);
+            content.Headers.ContentRange = ContentRangeHeaderValue.Parse(range);
+            content.Headers.ContentLength = contentLength;
+            return new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = content };
+        }));
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => ResumableHttpDownload.DownloadAsync(client,
+            new Uri("https://downloads.example.test/package"), directory.Destination, 1024, null, CancellationToken.None));
+
+        Assert.Equal(prefix, await File.ReadAllBytesAsync(directory.Destination));
+    }
+
+    [Fact]
+    public async Task RangeRejectionForAnEmptyFileRestartsTheDownload()
+    {
+        using var directory = new TemporaryDirectory();
+        var requests = 0;
+        using var client = new HttpClient(new ResponseHandler(request =>
+        {
+            Assert.Null(request.Headers.Range);
+            if (++requests != 1)
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([1, 2, 3]) };
+            var empty = new ByteArrayContent([]);
+            empty.Headers.ContentRange = new ContentRangeHeaderValue(0);
+            return new HttpResponseMessage(HttpStatusCode.RequestedRangeNotSatisfiable) { Content = empty };
+        }));
+
+        var result = await ResumableHttpDownload.DownloadAsync(client,
+            new Uri("https://downloads.example.test/package"), directory.Destination, 1024, null, CancellationToken.None);
+
+        Assert.Equal(2, requests);
+        Assert.Equal(3, result.BytesReceived);
+        Assert.Equal(new byte[] { 1, 2, 3 }, await File.ReadAllBytesAsync(directory.Destination));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ResumeRejectsAnOffsetThatChangedDuringTheRequest(bool serverReportsComplete)
+    {
+        using var directory = new TemporaryDirectory();
+        await File.WriteAllBytesAsync(directory.Destination, [1, 2, 3]);
+        var newerPartial = new byte[] { 1, 2, 3, 4 };
+        using var client = new HttpClient(new ResponseHandler(request =>
+        {
+            Assert.Equal(3, request.Headers.Range?.Ranges.Single().From);
+            File.WriteAllBytes(directory.Destination, newerPartial);
+            if (serverReportsComplete)
+            {
+                var empty = new ByteArrayContent([]);
+                empty.Headers.ContentRange = new ContentRangeHeaderValue(3);
+                return new HttpResponseMessage(HttpStatusCode.RequestedRangeNotSatisfiable) { Content = empty };
+            }
+            var content = new ByteArrayContent([4, 5, 6]);
+            content.Headers.ContentRange = new ContentRangeHeaderValue(3, 5, 6);
+            return new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = content };
+        }));
+
+        await Assert.ThrowsAsync<IOException>(() => ResumableHttpDownload.DownloadAsync(client,
+            new Uri("https://downloads.example.test/package"), directory.Destination, 1024, null, CancellationToken.None));
+
+        Assert.Equal(newerPartial, await File.ReadAllBytesAsync(directory.Destination));
+    }
+
+    private sealed class ResponseHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(respond(request));
+    }
+
     private sealed class RangeHandler(byte[] content, int expectedOffset) : HttpMessageHandler
     {
         public long? RequestedOffset { get; private set; }

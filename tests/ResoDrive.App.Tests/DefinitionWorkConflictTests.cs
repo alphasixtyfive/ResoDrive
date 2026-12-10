@@ -11,9 +11,10 @@ public sealed class DefinitionWorkConflictTests
         var edited = Mount('U', "Unimor");
         var mounted = Mount('M', "Mounted");
 
-        var analysis = DefinitionWorkConflict.Analyze(
+        var changes = new DefinitionWorkConflict(
             [edited, mounted],
-            [edited with { DisplayName = "Updated" }, mounted],
+            [edited with { DisplayName = "Updated" }, mounted]);
+        var analysis = changes.FindActiveWork(
             [mounted.Id],
             [],
             []);
@@ -27,9 +28,10 @@ public sealed class DefinitionWorkConflictTests
     {
         var edited = Mount('U', "Unimor");
 
-        var analysis = DefinitionWorkConflict.Analyze(
+        var changes = new DefinitionWorkConflict(
             [edited],
-            [edited with { DisplayName = "Updated" }],
+            [edited with { DisplayName = "Updated" }]);
+        var analysis = changes.FindActiveWork(
             [edited.Id],
             [],
             []);
@@ -52,12 +54,13 @@ public sealed class DefinitionWorkConflictTests
             }]
         };
 
-        var analysis = DefinitionWorkConflict.Analyze(
+        var changes = new DefinitionWorkConflict(
             [edited],
-            [edited with { DisplayName = "Updated" }],
+            [edited with { DisplayName = "Updated" }]);
+        var analysis = changes.FindActiveWork(
             [],
             [],
-            [$"sync:{syncId:N}"]);
+            [new(syncId, IsSync: true)]);
 
         Assert.True(analysis.HasBlockingWork);
     }
@@ -76,14 +79,15 @@ public sealed class DefinitionWorkConflictTests
             }]
         };
 
-        var analysis = DefinitionWorkConflict.Analyze(
+        var changes = new DefinitionWorkConflict(
             [edited],
-            [replacement],
+            [replacement]);
+        var analysis = changes.FindActiveWork(
             [edited.Id],
             [],
             []);
 
-        Assert.Contains(edited.Id, analysis.ChangedMountIds);
+        Assert.True(changes.SettingsChanged);
         Assert.Empty(analysis.ActiveChangedMountIds);
         Assert.False(analysis.HasBlockingWork);
     }
@@ -94,9 +98,10 @@ public sealed class DefinitionWorkConflictTests
         var mounted = Mount('M', "Mounted");
         var added = Mount('U', "Unimor");
 
-        var analysis = DefinitionWorkConflict.Analyze(
+        var changes = new DefinitionWorkConflict(
             [mounted],
-            [mounted, added],
+            [mounted, added]);
+        var analysis = changes.FindActiveWork(
             [mounted.Id],
             [],
             []);
@@ -111,14 +116,42 @@ public sealed class DefinitionWorkConflictTests
         var edited = Mount('U', "Unimor");
         var other = Mount('M', "Other");
 
-        var analysis = DefinitionWorkConflict.Analyze(
+        var changes = new DefinitionWorkConflict(
             [edited, other],
-            [edited with { DisplayName = "Updated" }, other],
+            [edited with { DisplayName = "Updated" }, other]);
+        var analysis = changes.FindActiveWork(
             [],
             [],
-            [$"mount:{other.Id:N}"]);
+            [new(other.Id)]);
 
         Assert.False(analysis.HasBlockingWork);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReloadComparesNestedArgumentsByValue(bool editArgument)
+    {
+        var job = new SyncJobSettings
+        {
+            Id = Guid.NewGuid(),
+            DisplayName = "Backup",
+            LocalPath = @"C:\Data",
+            Arguments = ["--transfers", "2"]
+        };
+        var current = Mount('U', "Drive") with { Arguments = ["--read-only"], SyncJobs = [job] };
+        var incoming = current with
+        {
+            Arguments = ["--read-only"],
+            SyncJobs = [job with { Arguments = ["--transfers", editArgument ? "4" : "2"] }]
+        };
+
+        var changes = new DefinitionWorkConflict([current], [incoming]);
+        var analysis = changes.FindActiveWork([current.Id], [], [new(job.Id, IsSync: true)]);
+
+        Assert.Equal(editArgument, changes.SettingsChanged);
+        Assert.Equal(editArgument, analysis.HasBlockingWork);
+        Assert.Empty(analysis.ActiveChangedMountIds);
     }
 
     private static MountSettings Mount(char driveLetter, string name) => new()

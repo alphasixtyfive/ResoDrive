@@ -22,8 +22,7 @@ public sealed partial class Worker : BackgroundService
     private readonly SemaphoreSlim _scheduleStateGate = new(1, 1);
     // Mount work is already bounded to one request per configured drive.
     private readonly SemaphoreSlim _syncSlots = new(2, 2);
-    private readonly ConcurrentDictionary<string, CancellationTokenSource> _operations = new();
-    private readonly ConcurrentDictionary<string, CancellationTokenSource> _connectionRetryOperations = new();
+    private readonly ConcurrentDictionary<HostOperationKey, HostOperation> _operations = new();
     private readonly ConcurrentDictionary<MountId, HostCacheRecovery> _cacheRecoveries = new();
     private readonly CacheRecoveryResultStore _cacheRecoveryResults;
     private readonly ConcurrentDictionary<int, Task> _tasks = new();
@@ -150,9 +149,9 @@ public sealed partial class Worker : BackgroundService
 
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
-        foreach (var source in _operations.Values)
+        foreach (var operation in _operations.Values)
         {
-            CancelOperation(source);
+            CancelOperation(operation.Cancellation);
         }
 
         try
@@ -207,9 +206,9 @@ public sealed partial class Worker : BackgroundService
         _reloadGate.Dispose();
         _scheduleStateGate.Dispose();
         _syncSlots.Dispose();
-        foreach (var source in _operations.Values)
+        foreach (var operation in _operations.Values)
         {
-            source.Dispose();
+            operation.Cancellation.Dispose();
         }
         base.Dispose();
     }
@@ -640,32 +639,28 @@ public sealed partial class Worker : BackgroundService
         }
         var rclone = new RcloneRuntimeLocator(_paths).ExecutablePath;
         var config = _paths.ConfigFile;
-        var definitionsChanged = _settings is not null &&
-            !string.Equals(
-                JsonSerializer.Serialize(_settings.Mounts),
-                JsonSerializer.Serialize(settings.Mounts),
-                StringComparison.Ordinal);
+        var changes = _settings is { } current ? new DefinitionWorkConflict(current.Mounts, settings.Mounts) : null;
         // A partial startup view may leave bad drives untouched. During reload,
         // never interpret a quarantined entry as a request to disconnect a drive.
-        if (definitionsChanged && runtime.DriveIssues.Count != 0)
+        if (changes is { SettingsChanged: true } && runtime.DriveIssues.Count != 0)
             return Result.Failure("settings.drive_repair_required",
                 "Some drive entries in settings.json need repair. The host kept its current drive configuration.");
         if (_settings is null && await CheckForRemoteWipeAsync(token).ConfigureAwait(false))
             return Result.Failure("host.remote_wipe", "Nextcloud requested removal of local ResoDrive data.");
-        if (_settings is null || definitionsChanged)
+        if (changes is null or { SettingsChanged: true })
         {
             if (await EnrollRemoteWipeAsync(definitions, token).ConfigureAwait(false) &&
                 await CheckForRemoteWipeAsync(token).ConfigureAwait(false))
                 return Result.Failure("host.remote_wipe", "Nextcloud requested removal of local ResoDrive data.");
         }
-        var definitionWork = AnalyzeDefinitionWork(settings);
-        if (definitionsChanged && definitionWork.HasBlockingWork)
+        var definitionWork = FindActiveDefinitionWork(changes);
+        if (definitionWork.HasBlockingWork)
         {
             return Result.Failure(
                 "host.work_active",
                 "Unmount the drives being changed and wait for their queued operations and active sync jobs.");
         }
-        if (definitionsChanged && definitionWork.ActiveChangedMountIds.Count != 0 && !restartChangedMounts)
+        if (definitionWork.ActiveChangedMountIds.Count != 0 && !restartChangedMounts)
         {
             return Result.Failure(
                 "host.mount_restart_required",
@@ -810,10 +805,10 @@ public sealed partial class Worker : BackgroundService
         (_mounts?.GetSnapshots().Any(snapshot => snapshot.Lifecycle is not MountLifecycle.Stopped and not MountLifecycle.Failed and not MountLifecycle.WaitingForConnection) ?? false) ||
         (_syncs?.GetSnapshots().Any(snapshot => snapshot.Lifecycle is SyncLifecycle.Running or SyncLifecycle.Queued) ?? false);
 
-    private DefinitionWorkAnalysis AnalyzeDefinitionWork(ManagerSettings incoming)
+    private DefinitionWorkAnalysis FindActiveDefinitionWork(DefinitionWorkConflict? changes)
     {
-        if (_settings is null)
-            return new(new HashSet<Guid>(), new HashSet<Guid>(), false);
+        if (changes is null || !changes.SettingsChanged)
+            return new(new HashSet<Guid>(), false);
 
         var activeMountIds = _mounts?.GetSnapshots()
             .Where(snapshot => snapshot.Lifecycle is not MountLifecycle.Stopped and not MountLifecycle.Failed)
@@ -822,9 +817,7 @@ public sealed partial class Worker : BackgroundService
             .Where(snapshot => snapshot.Lifecycle == SyncLifecycle.Running)
             .Select(snapshot => snapshot.JobId.Value) ?? [];
 
-        return DefinitionWorkConflict.Analyze(
-            _settings.Mounts,
-            incoming.Mounts,
+        return changes.FindActiveWork(
             activeMountIds,
             activeSyncIds,
             _operations.Keys);

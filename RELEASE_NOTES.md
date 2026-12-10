@@ -1,5 +1,5 @@
-ResoDrive now explains when Windows cannot start the installer with administrator rights. Opening ResoDrive during an update waits until the installer finishes before drives can mount again.
+Updates from older installations can roll back the program folder migration if Windows fails to save the security settings. If Windows Installer rollback is disabled, ResoDrive stops the installation and explains how to proceed.
 
-Repair can restore a missing ResoDrive executable. If moving settings from an older version takes too long, ResoDrive shows a warning so you can retry.
+Migration now removes its temporary tasks even when the old program folder contains unrelated files. ResoDrive preserves those files. Update downloads and background drive recovery also handle interrupted connections more reliably.
 
 Update from **Settings** or download the **Setup installer** below.

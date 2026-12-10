@@ -56,7 +56,7 @@ public sealed class RuntimeIdentityHostTests : IDisposable
         }
         finally
         {
-            var operations = (ConcurrentDictionary<string, CancellationTokenSource>)typeof(Worker)
+            var operations = (ConcurrentDictionary<HostOperationKey, HostOperation>)typeof(Worker)
                 .GetField("_operations", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(worker)!;
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             while (!operations.IsEmpty) await Task.Delay(10, deadline.Token);

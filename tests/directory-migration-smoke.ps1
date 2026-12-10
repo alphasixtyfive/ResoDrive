@@ -41,9 +41,22 @@ function Invoke-Msi([string]$Arguments, [switch]$Failure) {
     try {
         if (-not $process.WaitForExit(180000)) { throw 'Migration MSI timed out.' }
         if ($Failure) {
-            if ($process.ExitCode -in @(0, 3010)) { throw 'The conflicting deployment profile did not block installation.' }
+            if ($process.ExitCode -notin @(1603, 1625)) { throw "Expected an MSI rejection, got $($process.ExitCode)." }
         } elseif ($process.ExitCode -notin @(0, 3010)) { throw "Migration MSI failed: $($process.ExitCode)" }
     } finally { $process.Dispose() }
+}
+
+function Assert-RollbackGuard([string]$LogName, [string]$OldAppHash, [string]$Options = '') {
+    $log = Join-Path $evidence $LogName
+    Invoke-Msi "/i `"$msi`" /qn /norestart $Options /l*v `"$log`"" -Failure
+    $transcript = Get-Content -LiteralPath $log -Raw
+    if (!$transcript.Contains('ResoDrive requires Windows Installer rollback') -or
+        $transcript -match 'Action start [^\r\n]+: (PrepareInstalledResoDriveForUpgrade|InstallInitialize|RemoveExistingProducts)\.') {
+        throw 'A rollback-disabled upgrade reached preparation or failed for an unrelated reason.'
+    }
+    if ((Get-FileHash -LiteralPath $oldApp).Hash -ine $OldAppHash -or (Test-Path -LiteralPath $newApp)) {
+        throw 'The rollback-disabled upgrade changed the installed application.'
+    }
 }
 function Stop-Application([string]$Directory, [string]$Data) {
     $process = Start-Process $candidate -ArgumentList @('--prepare-install', ('"' + $Directory + '"'), '2', ('"' + $Data + '"')) -PassThru -WindowStyle Hidden
@@ -91,6 +104,20 @@ try {
         -Description 'Starts ResoDrive for this user at sign-in. Managed by ResoDrive.' | Out-Null
     Disable-ScheduledTask -TaskName $startupName | Out-Null
 
+    Assert-RollbackGuard 'rollback-disabled-property.log' $oldHash 'DISABLEROLLBACK=1'
+    $installerPolicy = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SOFTWARE\Policies\Microsoft\Windows\Installer')
+    try {
+        $previousRollbackPolicy = $installerPolicy.GetValue('DisableRollback', $null)
+        $previousRollbackKind = if ($null -ne $previousRollbackPolicy) { $installerPolicy.GetValueKind('DisableRollback') }
+        try {
+            $installerPolicy.SetValue('DisableRollback', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+            Assert-RollbackGuard 'rollback-disabled-policy.log' $oldHash
+        } finally {
+            if ($null -eq $previousRollbackPolicy) { $installerPolicy.DeleteValue('DisableRollback', $false) }
+            else { $installerPolicy.SetValue('DisableRollback', $previousRollbackPolicy, $previousRollbackKind) }
+        }
+    } finally { $installerPolicy.Dispose() }
+
     # A real deferred-action failure must restore the old MSI and owned startup task.
     New-Item -ItemType Directory -Path $newInstall -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $oldInstall 'profiles.json'), '{"schemaVersion":2,"profiles":[]}')
@@ -105,6 +132,9 @@ try {
         throw 'Rollback changed the independent destination profile.'
     }
     Remove-Item -LiteralPath (Join-Path $newInstall 'profiles.json')
+    $unrelatedLegacyFile = Join-Path $oldInstall 'preserve-unmanaged.txt'
+    [IO.File]::WriteAllText($unrelatedLegacyFile, 'This file belongs to the deployment, not ResoDrive.')
+    $unrelatedLegacyHash = (Get-FileHash -LiteralPath $unrelatedLegacyFile).Hash
 
     # Initialize a signed-out account's old default root under that account's identity.
     $password = ConvertTo-SecureString ([Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(24)) + 'aA1!') -AsPlainText -Force
@@ -226,13 +256,22 @@ if ($Verify) {
         -RedirectStandardError (Join-Path $evidence 'user-verify-error.log') -RedirectStandardOutput (Join-Path $evidence 'user-verify-output.log')
     try { if (-not $verify.WaitForExit(30000) -or $verify.ExitCode -ne 0) { throw "Second-account preservation failed: $(Get-Content (Join-Path $evidence 'user-verify-error.log') -Raw)" } } finally { $verify.Dispose() }
     Start-ScheduledTask -TaskName 'ResoDrive Installation Migration Cleanup'
-    Wait-Until { -not (Test-Path $oldInstall) -and -not (Get-ScheduledTask -TaskName 'ResoDrive Installation Migration Cleanup' -ErrorAction SilentlyContinue) } 'Old installation cleanup did not finish.'
+    Wait-Until {
+        -not (Test-Path -LiteralPath $oldApp) -and
+        -not (Get-ScheduledTask -TaskName 'ResoDrive Installation Migration Cleanup' -ErrorAction SilentlyContinue)
+    } 'Old installation cleanup did not finish.'
     if (Get-ScheduledTask -TaskName $dataTask -ErrorAction SilentlyContinue) { throw 'Completed user migration task remains.' }
+    if ((Get-FileHash -LiteralPath $unrelatedLegacyFile).Hash -ine $unrelatedLegacyHash) {
+        throw 'Migration changed a file it did not own.'
+    }
+    Remove-Item -LiteralPath $unrelatedLegacyFile
+    [IO.Directory]::Delete($oldInstall, $false)
     [ordered]@{ PriorVersion = '0.3.30'; InstalledVersion = (Get-Item $newApp).VersionInfo.ProductVersion;
         CandidateMsiSha256 = (Get-FileHash $msi).Hash; InstalledExeSha256 = (Get-FileHash $newApp).Hash;
         NativeRollback = $true; ActualOldUpdater = $true; StartupDriveEnabled = $true; NoPremigrationHost = $true; OwnerCredentialsPreserved = $true;
         DefaultDataMoved = $true; DisabledStartupPreserved = $true; SignedOutUserMigrated = $true;
-        LegacyInstallationRemoved = $true } | ConvertTo-Json | Set-Content (Join-Path $evidence 'result.json')
+        LegacyInstallationRemoved = $true; UnmanagedFilePreserved = $true; RollbackDisabledBlocked = $true } |
+        ConvertTo-Json | Set-Content (Join-Path $evidence 'result.json')
     Invoke-Msi "/x `"$msi`" /qn /norestart /l*v `"$evidence\uninstall.log`""
     Write-Output 'Directory migration acceptance passed: rollback, actual old updater, protected data, disabled startup and signed-out account.'
 } finally {

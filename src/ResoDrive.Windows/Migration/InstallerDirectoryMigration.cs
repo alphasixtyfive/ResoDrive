@@ -213,8 +213,8 @@ public static class InstallerDirectoryMigration
             throw new IOException("The migrated MSI installation could not be verified; cleanup was deferred.");
         DeleteMatching(InstallationDirectories.LegacyExecutable, plan.BridgeHash);
         DeleteMatching(Path.Combine(InstallationDirectories.Legacy, "profiles.json"), plan.ProfileHash);
+        // Unrelated contents can keep the directory in place after our work is done.
         RemoveIfEmpty(InstallationDirectories.Legacy);
-        if (Directory.Exists(InstallationDirectories.Legacy)) return; // Unknown files are never recursively deleted.
         var store = new ComStartupTaskStore();
         var pending = false;
         foreach (var profile in plan.Profiles)
@@ -462,7 +462,6 @@ public static class InstallerDirectoryMigration
         var root = XDocument.Parse(xml).Root!;
         var ns = root.Name.Namespace;
         var actions = root.Element(ns + "Actions")?.Elements().ToArray() ?? [];
-        var principal = root.Element(ns + "Principals")?.Element(ns + "Principal");
         return actions.Length == 1 && actions[0].Name == ns + "Exec" &&
             ScheduledTaskDefinition.UserId(xml) == "S-1-5-18" &&
             root.Element(ns + "RegistrationInfo")?.Element(ns + "Description")?.Value == "Finishes the ResoDrive installation-directory migration." &&

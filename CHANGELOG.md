@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.66] (10 December 2026)
+
+* Keep legacy directory migration reversible if Windows security settings cannot be saved, and stop before changing the installation when Windows Installer rollback is disabled.
+* Finish migration and remove its temporary tasks while preserving unrelated files in the old program folder.
+* Reject inconsistent resumed downloads and improve background drive operation tracking and recovery.
+
 ## [0.3.65] (10 December 2026)
 
 * Explain when Windows cannot start the installer with administrator rights and keep drives stopped while an update is active.

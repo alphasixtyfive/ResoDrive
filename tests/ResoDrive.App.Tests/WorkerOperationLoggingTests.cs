@@ -32,7 +32,7 @@ public sealed class WorkerOperationLoggingTests
             typeof(Worker).GetField("_syncs", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(worker, syncs);
             var queue = typeof(Worker).GetMethod("QueueSync", BindingFlags.Instance | BindingFlags.NonPublic)!;
             Assert.True((bool)queue.Invoke(worker, [mount.Id, job.Id, CancellationToken.None])!);
-            var operations = (ConcurrentDictionary<string, CancellationTokenSource>)typeof(Worker)
+            var operations = (ConcurrentDictionary<HostOperationKey, HostOperation>)typeof(Worker)
                 .GetField("_operations", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(worker)!;
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             while (!operations.IsEmpty) await Task.Delay(10, deadline.Token);

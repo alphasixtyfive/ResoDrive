@@ -15,6 +15,8 @@ internal sealed class CallbackProgress<T>(Action<T> callback) : IProgress<T>
 internal static class ResumableHttpDownload
 {
     private const int BufferSize = 128 * 1024;
+    private const string PartialFileChanged = "The partial download changed while the connection was starting. Retry the download.";
+
 
     internal static async Task<DownloadProgress> DownloadAsync(
         HttpClient client,
@@ -67,9 +69,12 @@ internal static class ResumableHttpDownload
                 networkToken).ConfigureAwait(false);
             timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
 
-            if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable &&
-                response.Content.Headers.ContentRange?.Length == existingLength)
+            var range = response.Content.Headers.ContentRange;
+            if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && existingLength > 0 &&
+                IsByteRange(range) && range is { From: null, To: null } && range.Length == existingLength)
             {
+                if (new FileInfo(path).Length != existingLength)
+                    throw new IOException(PartialFileChanged);
                 progress?.Report(new DownloadProgress(existingLength, existingLength));
                 return new DownloadProgress(existingLength, existingLength);
             }
@@ -83,15 +88,28 @@ internal static class ResumableHttpDownload
 
             response.EnsureSuccessStatusCode();
             var append = response.StatusCode == HttpStatusCode.PartialContent;
-            if (append && response.Content.Headers.ContentRange?.From != existingLength)
-                throw new InvalidDataException("The download server returned an invalid byte range.");
-            if (!append)
-                existingLength = 0;
+            var contentLength = response.Content.Headers.ContentLength;
+            var totalLength = contentLength;
+            var expectedFileLength = contentLength;
+            if (append)
+            {
+                if (range is not { From: { } start, To: { } end } || !IsByteRange(range) ||
+                    start != existingLength || end < start || range.Length <= end)
+                    throw new InvalidDataException("The download server returned an invalid byte range.");
+                if (end >= maximumBytes || range.Length > maximumBytes || contentLength > maximumBytes - existingLength)
+                    throw new InvalidDataException("The download is larger than expected.");
 
-            var remainingLength = response.Content.Headers.ContentLength;
-            var totalLength = response.Content.Headers.ContentRange?.Length ??
-                (remainingLength is >= 0 ? checked(existingLength + remainingLength.Value) : null);
-            if (totalLength is > 0 && totalLength > maximumBytes)
+                expectedFileLength = end + 1;
+                if (contentLength is { } length && length != expectedFileLength - existingLength)
+                    throw new InvalidDataException("The download server returned conflicting byte counts.");
+                totalLength = range.Length ?? (contentLength is not null ? expectedFileLength : null);
+            }
+            else
+            {
+                existingLength = 0;
+            }
+
+            if (totalLength > maximumBytes)
                 throw new InvalidDataException("The download is larger than expected.");
 
             progress?.Report(new DownloadProgress(existingLength, totalLength));
@@ -106,6 +124,8 @@ internal static class ResumableHttpDownload
                 FileShare.None,
                 BufferSize,
                 FileOptions.Asynchronous | FileOptions.SequentialScan);
+            if (append && destinationStream.Length != existingLength)
+                throw new IOException(PartialFileChanged);
             var buffer = new byte[BufferSize];
             var received = existingLength;
             while (true)
@@ -115,21 +135,27 @@ internal static class ResumableHttpDownload
                 timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
                 if (count == 0)
                     break;
-                received = checked(received + count);
-                if (received > maximumBytes)
+                if (count > maximumBytes - received)
                     throw new InvalidDataException("The download is larger than expected.");
+                received += count;
+                if (received > expectedFileLength)
+                    throw new InvalidDataException("The download contained more bytes than the server declared.");
                 await destinationStream.WriteAsync(buffer.AsMemory(0, count), cancellationToken)
                     .ConfigureAwait(false);
                 progress?.Report(new DownloadProgress(received, totalLength));
             }
             await destinationStream.FlushAsync(cancellationToken).ConfigureAwait(false);
-            if (totalLength is not null && received != totalLength.Value)
+            if ((expectedFileLength is { } expected && received != expected) ||
+                (totalLength is { } total && received != total))
                 throw new InvalidDataException("The download ended before all bytes were received.");
             return new DownloadProgress(received, totalLength);
         }
 
         throw new HttpRequestException("The download could not be restarted.");
     }
+
+    private static bool IsByteRange(ContentRangeHeaderValue? range) =>
+        string.Equals(range?.Unit, "bytes", StringComparison.OrdinalIgnoreCase);
 
     private static long ExistingLength(string path, long maximumBytes)
     {

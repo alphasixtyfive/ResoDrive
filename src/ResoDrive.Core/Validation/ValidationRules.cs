@@ -35,7 +35,7 @@ internal static class ValidationRules
             issues.Add(new($"{codePrefix}.displayName.tooLong", $"Display names cannot exceed {MaximumNameLength} characters.", "displayName"));
         }
 
-        if (value.Any(IsUnsafeCharacter))
+        if (value.Any(char.IsControl))
         {
             issues.Add(new($"{codePrefix}.displayName.controlCharacter", "Display names cannot contain control characters.", "displayName"));
         }
@@ -60,7 +60,7 @@ internal static class ValidationRules
         }
 
         if (!value.Equals(value.Trim(), StringComparison.Ordinal) ||
-            value.IndexOfAny([':', '[', ']', '\r', '\n', '\0']) >= 0 ||
+            value.IndexOfAny([':', '[', ']']) >= 0 ||
             value.Any(char.IsControl))
         {
             issues.Add(new("mount.remoteName.invalid", "The remote name contains reserved or control characters.", "remoteName"));
@@ -83,7 +83,7 @@ internal static class ValidationRules
             issues.Add(new("path.remote.tooLong", $"Remote paths cannot exceed {MaximumPathLength} characters.", field));
         }
 
-        if (value.Any(IsUnsafeCharacter) || value.Contains('\\'))
+        if (value.Any(char.IsControl) || value.Contains('\\'))
         {
             issues.Add(new("path.remote.invalid", "Remote paths must use forward slashes and cannot contain control characters.", field));
         }
@@ -94,7 +94,7 @@ internal static class ValidationRules
             issues.Add(new("path.remote.traversal", "Remote paths cannot contain dot traversal segments.", field));
         }
 
-        if (value.Length > 1 && value.Contains("//", StringComparison.Ordinal))
+        if (value.Contains("//", StringComparison.Ordinal))
         {
             issues.Add(new("path.remote.emptySegment", "Remote paths cannot contain empty path segments.", field));
         }
@@ -111,7 +111,7 @@ internal static class ValidationRules
             return;
         }
 
-        ValidateWindowsPath(value, field, allowRoot: false, "path.local", issues);
+        ValidateWindowsPath(value, field, "path.local", issues);
     }
 
     internal static void ValidateDirectoryMountPath(
@@ -125,23 +125,20 @@ internal static class ValidationRules
             return;
         }
 
-        ValidateWindowsPath(value, field, allowRoot: false, "mount.target.directory", issues);
+        ValidateWindowsPath(value, field, "mount.target.directory", issues);
     }
 
     private static void ValidateWindowsPath(
         string value,
         string field,
-        bool allowRoot,
         string codePrefix,
         List<ValidationIssue> issues)
     {
-        if (value.Length > MaximumPathLength || value.Any(IsUnsafeCharacter))
+        if (value.Length > MaximumPathLength || value.Any(char.IsControl))
         {
             issues.Add(new($"{codePrefix}.invalid", "The path is too long or contains control characters.", field));
             return;
         }
-
-
         if (value.StartsWith(@"\\?\", StringComparison.Ordinal) ||
             value.StartsWith(@"\\.\", StringComparison.Ordinal) ||
             value.IndexOfAny(['"', '<', '>', '|', '*', '?']) >= 0 ||
@@ -169,7 +166,7 @@ internal static class ValidationRules
             }
 
             var root = Path.GetPathRoot(fullPath);
-            if (!allowRoot && root is not null &&
+            if (root is not null &&
                 fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
                     .Equals(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
             {
@@ -181,6 +178,4 @@ internal static class ValidationRules
             issues.Add(new($"{codePrefix}.invalid", "The path is not valid.", field));
         }
     }
-
-    private static bool IsUnsafeCharacter(char value) => value == '\0' || value == '\r' || value == '\n' || char.IsControl(value);
 }

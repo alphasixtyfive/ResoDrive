@@ -144,8 +144,7 @@ public partial class MainWindow
     }
 
     private static bool CanRetryHost(HostResponse response) =>
-        response.InitializationErrorCode is not null ||
-        response.ErrorCode is "host.unavailable" or "host.connection_lost" or "host.response_timeout";
+        response.InitializationErrorCode is not null || HostConnectionRecovery.IsTransientFailure(response);
 
     private void ShowHostInterrupted(string? detail, bool automaticRetry)
     {

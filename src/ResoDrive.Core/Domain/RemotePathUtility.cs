@@ -21,7 +21,7 @@ public static class RemotePathUtility
     public static bool IsWellFormed(string? path)
     {
         if (path is null || path.Length > MaximumLength || path.Contains('\\') ||
-            path.Contains("//", StringComparison.Ordinal) || path.Any(IsUnsafeCharacter))
+            path.Contains("//", StringComparison.Ordinal) || path.Any(char.IsControl))
         {
             return false;
         }
@@ -44,7 +44,4 @@ public static class RemotePathUtility
             ? name
             : $"{name} ({normalized})";
     }
-
-    private static bool IsUnsafeCharacter(char value) =>
-        value == '\0' || value == '\r' || value == '\n' || char.IsControl(value);
 }

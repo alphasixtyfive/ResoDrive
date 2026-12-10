@@ -4,20 +4,23 @@ using ResoDrive.Windows;
 
 namespace ResoDrive.Host;
 
+internal readonly record struct HostOperationKey(Guid Id, bool IsSync = false)
+{
+    public override string ToString() => $"{(IsSync ? "sync" : "mount")}:{Id:N}";
+}
+
+internal readonly record struct HostOperation(CancellationTokenSource Cancellation, bool IsConnectionRetry = false);
+
 public sealed partial class Worker
 {
-    private const string MountOperationPrefix = "mount:";
-    private const string SyncOperationPrefix = "sync:";
-
     private void QueueConnectionRetries(CancellationToken token)
     {
         var coordinator = _mounts;
         if (coordinator is null || _shutdownRequested) return;
         foreach (var candidate in coordinator.GetConnectionRetryCandidates())
         {
-            var key = MountKey(candidate.MountId);
-            Queue(key, cancellation => coordinator.RetryConnectionAsync(candidate, cancellation), token,
-                () => _connectionRetryOperations[key] = _operations[key]);
+            Queue(MountKey(candidate.MountId), cancellation => coordinator.RetryConnectionAsync(candidate, cancellation),
+                token, isConnectionRetry: true);
         }
     }
 
@@ -37,49 +40,60 @@ public sealed partial class Worker
     }
 
     private bool Queue(
-        string key,
+        HostOperationKey key,
         Func<CancellationToken, Task<OperationResult>> action,
         CancellationToken token,
         Action? onQueued = null,
-        Func<OperationResult, Task>? onCompleted = null)
+        Func<OperationResult, Task>? onCompleted = null,
+        bool isConnectionRetry = false)
     {
         if (_shutdownRequested)
             return false;
         var source = CancellationTokenSource.CreateLinkedTokenSource(token);
-        if (!_operations.TryAdd(key, source))
+        var operation = new HostOperation(source, isConnectionRetry);
+        if (!_operations.TryAdd(key, operation))
         {
             source.Dispose();
             return false;
         }
-        onQueued?.Invoke();
-        UpdateSessionProtection();
+        try
+        {
+            onQueued?.Invoke();
+            UpdateSessionProtection();
+        }
+        catch
+        {
+            _operations.TryRemove(new KeyValuePair<HostOperationKey, HostOperation>(key, operation));
+            source.Dispose();
+            throw;
+        }
         // Preflight can enter synchronous filesystem code before its first await.
         // Keep it off the command thread so the handler can release the reload gate promptly.
-        Track(Task.Run(() => RunAsync(key, source, action, onCompleted), CancellationToken.None));
+        Track(Task.Run(() => RunAsync(key, operation, action, onCompleted), CancellationToken.None));
         return true;
     }
 
-    private async Task RunAsync(string key, CancellationTokenSource source,
+    private async Task RunAsync(HostOperationKey key, HostOperation operation,
         Func<CancellationToken, Task<OperationResult>> action, Func<OperationResult, Task>? onCompleted)
     {
-        var isSync = key.StartsWith(SyncOperationPrefix, StringComparison.Ordinal);
+        var source = operation.Cancellation;
         OperationResult? result = null;
         try
         {
             source.Token.ThrowIfCancellationRequested();
-            if (isSync) await _syncSlots.WaitAsync(source.Token).ConfigureAwait(false);
+            if (key.IsSync) await _syncSlots.WaitAsync(source.Token).ConfigureAwait(false);
             try
             {
                 result = await action(source.Token).ConfigureAwait(false);
                 if (!result.Succeeded && result.Error?.Code != "sync.cancelled")
                 {
                     ReportMountOperationFailure(key, result.Error?.Message ?? "The drive operation could not finish. Retry the drive.");
-                    LogOperationFailure(_logger, key, result.Error?.Code, result.Error?.Message);
+                    LogOperationFailure(_logger, key.ToString(), result.Error?.Code, result.Error?.Message);
                 }
             }
             finally
             {
-                if (isSync) _syncSlots.Release();
+                if (key.IsSync) _syncSlots.Release();
             }
         }
         catch (OperationCanceledException) when (source.IsCancellationRequested)
@@ -91,7 +105,7 @@ public sealed partial class Worker
         {
             result = Result.Failure("host.operation_failed", "The drive operation could not finish. Retry the drive.", true);
             ReportMountOperationFailure(key, result.Error!.Message);
-            LogOperationException(_logger, key, exception);
+            LogOperationException(_logger, key.ToString(), exception);
         }
         finally
         {
@@ -102,17 +116,16 @@ public sealed partial class Worker
             }
             finally
             {
-                _connectionRetryOperations.TryRemove(new KeyValuePair<string, CancellationTokenSource>(key, source));
-                _operations.TryRemove(new KeyValuePair<string, CancellationTokenSource>(key, source));
+                _operations.TryRemove(new KeyValuePair<HostOperationKey, HostOperation>(key, operation));
                 source.Dispose();
                 UpdateSessionProtection();
             }
         }
     }
 
-    private void CancelOperation(string key)
+    private void CancelOperation(HostOperationKey key)
     {
-        if (_operations.TryGetValue(key, out var source)) CancelOperation(source);
+        if (_operations.TryGetValue(key, out var operation)) CancelOperation(operation.Cancellation);
     }
 
     private static void CancelOperation(CancellationTokenSource source)
@@ -124,28 +137,19 @@ public sealed partial class Worker
         }
     }
 
-    private void ReportMountOperationFailure(string key, string message)
+    private void ReportMountOperationFailure(HostOperationKey key, string message)
     {
-        if (TryGetOperationMountId(key, out var id)) _mounts?.ReportOperationFailure(id, message);
+        if (!key.IsSync) _mounts?.ReportOperationFailure(new MountId(key.Id), message);
     }
 
     private bool HasBlockingOperations(IReadOnlyList<MountSnapshot> mounts)
     {
         foreach (var key in _operations.Keys)
         {
-            if (!TryGetOperationMountId(key, out var id)) return true;
-            if (!mounts.Any(snapshot => snapshot.MountId == id && IsIdleConnectionWait(snapshot))) return true;
+            if (key.IsSync || !mounts.Any(snapshot => snapshot.MountId.Value == key.Id && IsIdleConnectionWait(snapshot)))
+                return true;
         }
         return false;
-    }
-
-    private static bool TryGetOperationMountId(string key, out MountId id)
-    {
-        id = default;
-        if (!key.StartsWith(MountOperationPrefix, StringComparison.Ordinal) ||
-            !Guid.TryParse(key.AsSpan(MountOperationPrefix.Length), out var value)) return false;
-        id = new MountId(value);
-        return true;
     }
 
     private static bool IsIdleConnectionWait(MountSnapshot snapshot) => snapshot is
@@ -156,7 +160,6 @@ public sealed partial class Worker
         Uploads: { Count: 0 }, UploadDetailsTruncated: false,
     };
 
-    private static string MountKey(MountId id) => $"{MountOperationPrefix}{id.Value:N}";
-    private static string SyncKey(SyncJobId id) => $"{SyncOperationPrefix}{id.Value:N}";
-
+    private static HostOperationKey MountKey(MountId id) => new(id.Value);
+    private static HostOperationKey SyncKey(SyncJobId id) => new(id.Value, IsSync: true);
 }
