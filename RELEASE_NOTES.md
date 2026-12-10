@@ -1,3 +1,5 @@
-Fixed dropdown menus that could open without showing their choices. In Add drive, choose **Manual** from the **Profile** menu to select **Nextcloud**, **WebDAV**, or **SFTP**.
+ResoDrive now explains when Windows cannot start the installer with administrator rights. Opening ResoDrive during an update waits until the installer finishes before drives can mount again.
 
-This release is signed with the ResoDrive internal certificate. Update from **Settings** or download the **Setup installer** below.
+Repair can restore a missing ResoDrive executable. If moving settings from an older version takes too long, ResoDrive shows a warning so you can retry.
+
+Update from **Settings** or download the **Setup installer** below.

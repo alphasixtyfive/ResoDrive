@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.65] (10 December 2026)
+
+* Explain when Windows cannot start the installer with administrator rights and keep drives stopped while an update is active.
+* Restore missing application files through repair and show a warning when moving settings takes too long.
+
 ## [0.3.64] (9 December 2026)
 
 * Fix dropdown menus that could open invisibly, including the profile and storage type choices in Add drive.

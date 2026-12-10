@@ -181,6 +181,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./tests/setup-update-smoke.ps1 -SetupPath (Get-ChildItem artifacts/win-x64/*-setup.exe).FullName -AppPath artifacts/win-x64/resodrive/resodrive.exe -UsePreviousUpdater
+      - name: Verify the reported 0.3.63 updater baseline
+        if: github.ref_name == 'v0.3.65'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tests/setup-update-smoke.ps1 -SetupPath (Get-ChildItem artifacts/win-x64/*-setup.exe).FullName -AppPath artifacts/win-x64/resodrive/resodrive.exe -UsePreviousUpdater -BaselineVersion '0.3.63'
       - name: Verify hidden CET choice through repair and an in-app version upgrade
         shell: pwsh
         run: ./tests/cet-upgrade-acceptance.ps1 -SetupPath (Get-ChildItem artifacts/win-x64/*-setup.exe).FullName -AppPath artifacts/win-x64/resodrive/resodrive.exe
