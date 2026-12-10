@@ -263,6 +263,9 @@ public sealed class ApplicationUpdateServiceTests
         var directory = Path.Combine(Path.GetTempPath(), "resodrive-app-update-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         File.WriteAllText(Path.Combine(directory, "resodrive-win-x64-0.2.29-setup.exe"), "old");
+        string[] retainedFiles = ["resodrive-win-x64-0.3.0.msi", "resodrive-win-x64-0.3.1-setup.exe", "resodrive-win-x64-local.msi"];
+        foreach (var file in retainedFiles)
+            File.WriteAllText(Path.Combine(directory, file), "retained");
         try
         {
             var result = await service.DownloadInstallerAsync(
@@ -278,6 +281,7 @@ public sealed class ApplicationUpdateServiceTests
             Assert.True(result.Succeeded, result.Error?.Message);
             Assert.Equal(payload, await File.ReadAllBytesAsync(result.Value!.InstallerPath));
             Assert.False(File.Exists(Path.Combine(directory, "resodrive-win-x64-0.2.29-setup.exe")));
+            Assert.All(retainedFiles, file => Assert.True(File.Exists(Path.Combine(directory, file))));
         }
         finally
         {

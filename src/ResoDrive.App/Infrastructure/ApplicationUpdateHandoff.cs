@@ -44,9 +44,35 @@ internal static class ApplicationUpdateHandoff
 {
     internal const string CompleteArgument = "--complete-update";
     internal const string OutcomeFileName = "application-update-result.json";
+    internal const string InstallationInProgressMessage = "ResoDrive is being updated. Open it after Windows Installer finishes.";
     private const string HandoffDirectoryEnvironmentVariable = "RDRIVE_UPDATE_HANDOFF_DIR";
+    private const string InstallationLockFileName = "application-update.lock";
+    private const int SharingViolation = unchecked((int)0x80070020);
+    private const int ErrorEaListInconsistent = 255;
     private const int ErrorCancelled = 1223;
+    private const string InstallerElevationFailureMessage =
+        "Windows reported an error starting the installer with administrator rights (error 255, 0x800700FF). " +
+        "Ask a Windows administrator to retry the installation and check Windows elevation if the error returns. " +
+        "ResoDrive was not updated.";
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+
+    internal static bool IsInstallationInProgress(string updatesDirectory)
+    {
+        try
+        {
+            using var probe = File.Open(Path.Combine(updatesDirectory, InstallationLockFileName), FileMode.Open,
+                FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return false;
+        }
+        catch (IOException exception)
+        {
+            return exception.HResult == SharingViolation;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
 
     internal static Process? OpenHostForShutdown(HostResponse uploads)
     {
@@ -128,6 +154,8 @@ internal static class ApplicationUpdateHandoff
         }
         if (!File.Exists(sourceExecutable) || !File.Exists(installer))
             throw new FileNotFoundException("The update handoff files are no longer available.");
+        if (IsInstallationInProgress(directory))
+            throw new InvalidOperationException(InstallationInProgressMessage);
 
         Directory.CreateDirectory(directory);
         var helperPath = Path.Combine(directory, "resodrive-update-helper.exe");
@@ -278,6 +306,21 @@ internal static class ApplicationUpdateHandoff
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        FileStream updateLock;
+        try
+        {
+            // Hold the lease before acknowledging readiness so a manual startup
+            // cannot reopen drives while the installer waits for approval.
+            var directory = Path.GetDirectoryName(request.OutcomePath)!;
+            updateLock = File.Open(Path.Combine(directory, InstallationLockFileName), FileMode.OpenOrCreate,
+                FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return 1;
+        }
+        using var installationLock = updateLock;
+
         if (runtime is null && Environment.GetEnvironmentVariable(UpdateHelperReadiness.EnvironmentVariable) is { Length: > 0 } pipeName)
         {
             Environment.SetEnvironmentVariable(UpdateHelperReadiness.EnvironmentVariable, null);
@@ -339,6 +382,11 @@ internal static class ApplicationUpdateHandoff
             status = "canceled";
             message = "Windows permission was canceled. ResoDrive was not updated.";
         }
+        catch (Win32Exception exception) when (prepared &&
+            NormalizeInstallerExitCode(exception.NativeErrorCode) == ErrorEaListInconsistent)
+        {
+            message = InstallerElevationFailureMessage;
+        }
         catch (Exception exception) when (
             exception is Win32Exception or InvalidOperationException or IOException or InvalidDataException or
                 UnauthorizedAccessException or TimeoutException)
@@ -358,6 +406,8 @@ internal static class ApplicationUpdateHandoff
             DateTimeOffset.UtcNow);
         TryWriteOutcome(request.OutcomePath, outcome);
 
+        // The helper's own relaunch must enter normal startup.
+        installationLock.Dispose();
         var acknowledged = false;
         Exception? relaunchException = null;
         string[] relaunchPaths;
@@ -495,6 +545,7 @@ internal static class ApplicationUpdateHandoff
         {
             var code when SecurityBlockMessage(code) is { } blocked => ("failed", blocked + " ResoDrive was not updated."),
             0 => ("succeeded", "The ResoDrive update was installed."),
+            ErrorEaListInconsistent => ("failed", InstallerElevationFailureMessage),
             1641 => ("succeeded", "The ResoDrive update was installed and Windows initiated a restart."),
             3010 => ("succeeded", "The ResoDrive update was installed. Windows should be restarted."),
             1602 => ("canceled", "Windows Installer was canceled. ResoDrive was not updated."),

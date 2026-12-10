@@ -142,7 +142,8 @@ internal static partial class InstallerProcessInspection
 
     private static void StopVerifiedUi(string directory, int? hostProcessId, bool currentUserOnly, CancellationToken token)
     {
-        var candidates = GetInstalledProcesses(directory, token, requireTermination: true, currentUserOnly: currentUserOnly);
+        var candidates = GetInstalledProcesses(directory, token, requireTermination: true,
+            currentUserOnly: currentUserOnly, hostProcessId: hostProcessId);
         try
         {
             // Verify the entire set before closing any window. A newly started host,
@@ -235,7 +236,7 @@ internal static partial class InstallerProcessInspection
     }
 
     private static List<Candidate> GetInstalledProcesses(string directory, CancellationToken token,
-        bool requireTermination = false, bool currentUserOnly = false)
+        bool requireTermination = false, bool currentUserOnly = false, int? hostProcessId = null)
     {
         // Match the existing other-account exit allowance, within preparation's
         // 60-second overall deadline. Five seconds was insufficient on legacy upgrades.
@@ -246,7 +247,7 @@ internal static partial class InstallerProcessInspection
             var identityQueryDenied = false;
             try
             {
-                return GetInstalledProcessesOnce(directory, requireTermination, currentUserOnly,
+                return GetInstalledProcessesOnce(directory, requireTermination, currentUserOnly, hostProcessId,
                     out identityQueryDenied, token);
             }
             catch (IOException) when (currentUserOnly && identityQueryDenied &&
@@ -263,7 +264,7 @@ internal static partial class InstallerProcessInspection
     }
 
     private static List<Candidate> GetInstalledProcessesOnce(string directory, bool requireTermination,
-        bool currentUserOnly, out bool identityQueryDenied, CancellationToken token)
+        bool currentUserOnly, int? hostProcessId, out bool identityQueryDenied, CancellationToken token)
     {
         identityQueryDenied = false;
         var executable = Path.GetFullPath(Path.Combine(directory, "resodrive.exe"));
@@ -302,7 +303,7 @@ internal static partial class InstallerProcessInspection
                         continue;
                     if (process.SessionId != Process.GetCurrentProcess().SessionId)
                         throw new IOException("ResoDrive is running in another Windows session. Sign out of that session and retry the installation.");
-                    if (requireTermination)
+                    if (requireTermination && process.Id != hostProcessId)
                     {
                         // Keep the query handle until the operational handle is acquired,
                         // so Windows cannot recycle the PID between the two opens.

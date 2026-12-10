@@ -91,6 +91,9 @@ public static class Program
             return result.Succeeded ? 0 : 1;
         }
 
+        var configuredDataRoot = Environment.GetEnvironmentVariable("RDRIVE_DATA_DIR");
+        if (ReportUpdateInProgress(args, profileImport)) return 1;
+
         try
         {
             if (Environment.ProcessPath is { } current && InstallationDirectories.SamePath(current, InstallationDirectories.LegacyExecutable))
@@ -98,7 +101,7 @@ public static class Program
             DirectoryMigrationStartup.EnsureReady();
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException or
-            System.ComponentModel.Win32Exception or System.Text.Json.JsonException)
+            System.ComponentModel.Win32Exception or TimeoutException or System.Text.Json.JsonException)
         {
             // No normal app/host startup, diagnostics or folder creation until the
             // migration succeeds. Preserve the original root on any preflight error.
@@ -107,6 +110,9 @@ public static class Program
                 System.Windows.MessageBox.Show(exception.Message, "ResoDrive migration needs attention", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
             return 1;
         }
+
+        if (!string.Equals(configuredDataRoot, Environment.GetEnvironmentVariable("RDRIVE_DATA_DIR"), StringComparison.OrdinalIgnoreCase) &&
+            ReportUpdateInProgress(args, profileImport)) return 1;
 
         if (profileImport)
         {
@@ -208,6 +214,18 @@ public static class Program
         {
             // MainWindow.EnsureHostAsync performs the observable retry and reports failure.
         }
+    }
+
+    private static bool ReportUpdateInProgress(string[] args, bool profileImport)
+    {
+        if (!ApplicationUpdateHandoff.IsInstallationInProgress(new ApplicationPaths().Updates)) return false;
+        if (!profileImport && !args.Contains("--host", StringComparer.OrdinalIgnoreCase) &&
+            !args.Any(AutostartCommand.IsBackgroundArgument))
+        {
+            System.Windows.MessageBox.Show(ApplicationUpdateHandoff.InstallationInProgressMessage,
+                "ResoDrive update", System.Windows.MessageBoxButton.OK);
+        }
+        return true;
     }
 
     private static async Task<int> PrepareForUpdateAsync()

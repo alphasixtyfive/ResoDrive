@@ -33,8 +33,30 @@ public static partial class InstalledApplicationLocator
         return executable is null ? [] : [Path.GetDirectoryName(executable)!];
     }
 
+    // MSI repair must be able to inspect the registered location when the old
+    // executable is missing or its version disagrees with the registration.
+    public static IReadOnlyList<string> GetInstallationDirectoriesForPreparation() =>
+        GetInstallationDirectoriesForPreparation(new WindowsInstallerCatalog());
+
+    internal static IReadOnlyList<string> GetInstallationDirectoriesForPreparation(IInstalledApplicationCatalog catalog)
+    {
+        if (ResolveRegisteredExecutable(catalog) is not { } registration) return [];
+        if (!CanInspectForPreparation(registration.Path))
+            throw new InvalidOperationException("The registered ResoDrive installation path or executable could not be verified.");
+        return [Path.GetDirectoryName(registration.Path)!];
+    }
+
     internal static string? ResolveExecutablePath(IInstalledApplicationCatalog catalog,
         Func<string, Version, bool> matchesExecutable, string? expectedVersion = null)
+    {
+        if (ResolveRegisteredExecutable(catalog, expectedVersion) is not { } registration) return null;
+        if (!matchesExecutable(registration.Path, registration.Version))
+            throw new InvalidOperationException("The registered ResoDrive executable does not match its installed product. Run the latest ResoDrive Setup.");
+        return registration.Path;
+    }
+
+    private static (string Path, Version Version)? ResolveRegisteredExecutable(IInstalledApplicationCatalog catalog,
+        string? expectedVersion = null)
     {
         var products = catalog.ReadMachineInstallations();
         if (products.Count == 0) return null;
@@ -60,10 +82,22 @@ public static partial class InstalledApplicationLocator
         if (string.IsNullOrWhiteSpace(directory) || !Path.IsPathFullyQualified(directory) ||
             directory.StartsWith(@"\\", StringComparison.Ordinal))
             throw new InvalidOperationException("Windows did not record a verifiable local ResoDrive installation folder. Run the latest ResoDrive Setup.");
-        var executable = Path.Combine(Path.GetFullPath(directory), "resodrive.exe");
-        if (!matchesExecutable(executable, version))
-            throw new InvalidOperationException("The registered ResoDrive executable does not match its installed product. Run the latest ResoDrive Setup.");
-        return executable;
+        return (Path.Combine(Path.GetFullPath(directory), InstallationDirectories.ExecutableName), version);
+    }
+
+    private static bool CanInspectForPreparation(string path)
+    {
+        try
+        {
+            return IsRegularLocalExecutable(path, static root => new DriveInfo(root).DriveType, File.GetAttributes) &&
+                MatchesProductIdentity(FileVersionInfo.GetVersionInfo(path));
+        }
+        catch (IOException exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            // The process inspection still verifies all live matches against the
+            // registered location and prevents touching unverified work.
+            return true;
+        }
     }
 
     private static bool MatchesExecutable(string path, Version expected)
@@ -71,10 +105,13 @@ public static partial class InstalledApplicationLocator
         if (!IsRegularLocalExecutable(path, static root => new DriveInfo(root).DriveType, File.GetAttributes))
             return false;
         var info = FileVersionInfo.GetVersionInfo(path);
-        return info.ProductName == ProductName && info.CompanyName == Publisher &&
+        return MatchesProductIdentity(info) &&
             info.FileMajorPart == expected.Major && info.FileMinorPart == expected.Minor &&
             info.FileBuildPart == expected.Build && info.FilePrivatePart == Math.Max(expected.Revision, 0);
     }
+
+    private static bool MatchesProductIdentity(FileVersionInfo info) =>
+        info.ProductName == ProductName && info.CompanyName == Publisher;
 
     internal static bool IsRegularLocalExecutable(string path, Func<string, DriveType> driveType,
         Func<string, FileAttributes> attributes)

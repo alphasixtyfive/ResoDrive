@@ -145,6 +145,30 @@ public sealed partial class InstallerProcessInspectionTests
     }
 
     [Fact]
+    public async Task StoppingInstalledWindowsDoesNotRequirePermissionToTerminateTheHost()
+    {
+        using var fixture = new Fixture();
+        using var host = fixture.StartProcess("resodrive.exe");
+        using var identity = WindowsIdentity.GetCurrent();
+        const uint queryAndSynchronize = 0x00101000;
+        SetProcessAccess(host, identity.User!.Value, queryAndSynchronize);
+        using var reader = CreateReaderWithoutDebugPrivilege();
+
+        await WindowsIdentity.RunImpersonatedAsync(reader, async () =>
+        {
+            using var query = OpenProcess(queryAndSynchronize, false, host.Id);
+            Assert.False(query.IsInvalid);
+            using var terminate = OpenProcess(0x0001, false, host.Id);
+            Assert.Equal(5, Marshal.GetLastPInvokeError());
+            Assert.True(terminate.IsInvalid);
+
+            await InstallerProcessInspection.StopVerifiedUiAsync(
+                fixture.Binaries, host.Id, CancellationToken.None);
+            Assert.False(host.HasExited);
+        });
+    }
+
+    [Fact]
     public async Task QueryableMatchedProcessWithoutTerminationRightsStillBlocksAndKeepsData()
     {
         using var fixture = new Fixture();

@@ -54,6 +54,21 @@ These ownership rules follow the pinned WiX 5.0.2 engine's
 [package registration flags](https://github.com/wixtoolset/wix/blob/v5.0.2/src/burn/engine/package.cpp)
 and [final registration calculation](https://github.com/wixtoolset/wix/blob/v5.0.2/src/burn/engine/apply.cpp).
 
+### If Setup fails to start its elevated process
+
+`Failed to launch elevated child process` with `0x800700ff` means Windows
+returned error 255 while launching the Burn engine. The MSI has yet to run.
+Check whether **Run as administrator** works for Command Prompt from the same
+Windows session. If it fails there too, have the Windows administrator
+investigate elevation for that account. If only Setup fails, check the Windows
+Application and Code Integrity event logs around the failure time.
+
+For a current MSI-owned installation with the compatible x64 .NET Desktop
+Runtime, an administrator can use the signed release MSI directly. Have the
+ResoDrive user finish pending uploads and exit from the tray before starting the
+manual upgrade. Close the installer after it completes and open ResoDrive from
+Start in the original user's session. Settings and cache belong to that account.
+
 MSI or the setup bundle owns routine installation progress. Preparation runs in
 the background under the existing MSI action text and must not open a second
 progress window. An interactive blocked preparation shows its specific reason

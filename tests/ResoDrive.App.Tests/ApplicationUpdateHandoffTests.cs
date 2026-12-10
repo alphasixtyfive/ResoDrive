@@ -119,6 +119,38 @@ public sealed class ApplicationUpdateHandoffTests
         Assert.Equal(request.SourceExecutablePath, runtime.StartedPath);
     }
 
+    [Theory]
+    [InlineData(false, 255)]
+    [InlineData(false, unchecked((int)0x800700FF))]
+    [InlineData(true, 255)]
+    public async Task InstallerElevationFailureRecordsWindowsErrorAndReopensTheSource(bool launchFailed, int code)
+    {
+        using var directory = new TemporaryDirectory();
+        var request = Request(directory.Path) with
+        {
+            InstallerPath = Path.Combine(directory.Path, "resodrive-win-x64-0.3.0-setup.exe"),
+        };
+        var runtime = new FakeRuntime
+        {
+            InstallerException = launchFailed ? new Win32Exception(code) : null,
+            InstallerExitCode = launchFailed ? 0 : code,
+            ReadyAcknowledged = true,
+        };
+
+        Assert.Equal(1, await ApplicationUpdateHandoff.CompleteAsync(request, runtime));
+
+        var outcome = ReadOutcome(request.OutcomePath);
+        Assert.Equal("failed", outcome.Status);
+        Assert.Equal(launchFailed ? (int?)null : code, outcome.InstallerExitCode);
+        Assert.Contains("administrator rights", outcome.Message, StringComparison.Ordinal);
+        Assert.Contains("0x800700FF", outcome.Message, StringComparison.Ordinal);
+        if (!launchFailed)
+            Assert.Contains("resodrive-win-x64-0.3.0-setup.setup.log", outcome.Message, StringComparison.Ordinal);
+        Assert.True(outcome.Finalized);
+        Assert.True(outcome.RelaunchAcknowledged);
+        Assert.Equal(request.SourceExecutablePath, runtime.StartedPath);
+    }
+
     [Fact]
     public void FinalReceiptLeftByLegacyHelperIsRecoveredAndRemovedWithTheFirstReceipt()
     {
@@ -242,6 +274,8 @@ public sealed class ApplicationUpdateHandoffTests
         {
             InstallerException = new Win32Exception(1223),
             ReadyAcknowledged = true,
+            BeforeInstaller = () => Assert.True(ApplicationUpdateHandoff.IsInstallationInProgress(directory.Path)),
+            BeforeRelaunch = () => Assert.False(ApplicationUpdateHandoff.IsInstallationInProgress(directory.Path)),
         };
 
         var exitCode = await ApplicationUpdateHandoff.CompleteAsync(request, runtime);
@@ -557,6 +591,8 @@ public sealed class ApplicationUpdateHandoffTests
         public Exception? InstallerException { get; init; }
         public Exception? PreparationException { get; init; }
         public bool ReadyAcknowledged { get; init; }
+        public Action? BeforeInstaller { get; init; }
+        public Action? BeforeRelaunch { get; init; }
         public Exception? FirstStartException { get; init; }
         public string? ResolvedExecutable { get; init; }
         public bool ApplicationStarted { get; private set; }
@@ -586,6 +622,7 @@ public sealed class ApplicationUpdateHandoffTests
             CancellationToken cancellationToken)
         {
             Events.Add("installer");
+            BeforeInstaller?.Invoke();
             return InstallerException is null
                 ? Task.FromResult(InstallerExitCode)
                 : Task.FromException<int>(InstallerException);
@@ -594,6 +631,7 @@ public sealed class ApplicationUpdateHandoffTests
         public bool StartApplication(string executablePath)
         {
             Events.Add("relaunch");
+            BeforeRelaunch?.Invoke();
             ApplicationStarted = true;
             StartedPath = executablePath;
             StartedPaths.Add(executablePath);

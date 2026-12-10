@@ -312,6 +312,15 @@ try {
     Assert-Stopped $running
     Assert-OneRemovableAppEntry
     Assert-DataPreserved
+
+    # Simulate the executable being quarantined after a successful installation.
+    Assert-CandidateInstalled
+    Remove-Item -LiteralPath $app
+    Invoke-Installer $msiexec "/i `"$candidateMsi`" REINSTALL=ALL REINSTALLMODE=amus /quiet /norestart /l*v `"$testRoot\repair-missing-executable.log`""
+    Assert-CandidateInstalled
+    Assert-OneRemovableAppEntry
+    Assert-DataPreserved
+
     $running = Start-TestApplication
     Invoke-Installer $msiexec "/x $candidateProductCode /quiet /norestart /l*v `"$testRoot\uninstall.log`""
     Assert-Stopped $running

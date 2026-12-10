@@ -167,7 +167,7 @@ public sealed partial class ApplicationUpdateService
                         .Equals(expectedHash, StringComparison.OrdinalIgnoreCase))
                 {
                     progress?.Report(new ApplicationUpdateDownloadProgress(cached.Length, cached.Length));
-                    RemoveOlderInstallers(directory, installerPath);
+                    RemoveOlderInstallers(directory, version);
                     return Result.Success(new ApplicationUpdatePackage(update.AvailableVersion, installerPath, expectedHash));
                 }
             }
@@ -205,7 +205,7 @@ public sealed partial class ApplicationUpdateService
             }
 
             File.Move(temporaryPath, installerPath, true);
-            RemoveOlderInstallers(directory, installerPath);
+            RemoveOlderInstallers(directory, version);
             return Result.Success(new ApplicationUpdatePackage(
                 update.AvailableVersion,
                 installerPath,
@@ -329,12 +329,12 @@ public sealed partial class ApplicationUpdateService
         return match.Success && Version.TryParse(match.Groups[1].Value, out version!);
     }
 
-    private static void RemoveOlderInstallers(string directory, string current)
+    private static void RemoveOlderInstallers(string directory, Version current)
     {
-        foreach (var path in Directory.EnumerateFiles(directory, "resodrive-win-x64-*.msi")
-            .Concat(Directory.EnumerateFiles(directory, "resodrive-win-x64-*-setup.exe")))
+        foreach (var path in Directory.EnumerateFiles(directory, "resodrive-win-x64-*"))
         {
-            if (!path.Equals(current, StringComparison.OrdinalIgnoreCase))
+            var match = CachedInstallerNamePattern().Match(Path.GetFileName(path));
+            if (match.Success && Version.TryParse(match.Groups[1].Value, out var cachedVersion) && cachedVersion < current)
                 DeleteIfPresent(path);
         }
     }
@@ -363,6 +363,10 @@ public sealed partial class ApplicationUpdateService
 
     [GeneratedRegex(@"\A([0-9a-fA-F]{64})[ \t]+\*?([^\\/\r\n]+)\z", RegexOptions.CultureInvariant)]
     private static partial Regex ChecksumLinePattern();
+
+    [GeneratedRegex(@"\Aresodrive-win-x64-([0-9]+\.[0-9]+\.[0-9]+)(?:-setup\.exe|\.msi)\z",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex CachedInstallerNamePattern();
 
     [GeneratedRegex(@"(?i)^v?(\d+\.\d+\.\d+)(?:\+[0-9a-z.-]+)?$", RegexOptions.CultureInvariant)]
     private static partial Regex StableVersionPattern();

@@ -268,6 +268,11 @@ public partial class MainWindow
     {
         if (_applicationUpdateBusy || _applicationUpdate is not { UpdateAvailable: true } update)
             return;
+        if (ApplicationUpdateHandoff.IsInstallationInProgress(_paths.Updates))
+        {
+            SetLiveText(ApplicationUpdateStatusText, ApplicationUpdateHandoff.InstallationInProgressMessage);
+            return;
+        }
 
         var activeMounts = _model.Mounts.Count(mount => mount.ShouldStop || mount.IsTransient);
         var activeSyncs = _model.Jobs.Count(job => job.IsBusy);

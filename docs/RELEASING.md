@@ -130,6 +130,14 @@ Also verify the real in-app update from the prior public version and inspect the
 installed ProductVersion/commit. A build, mocked exit code, or XML assertion is
 not a substitute for this check. Never skip an upload block to make a test pass.
 
+On changes to installer elevation or the updater handoff, repeat the in-app
+upgrade from a disposable standard-user session and approve the prompt with a
+separate administrator account. Record the setup and MSI logs, the installed
+version, the account that owns the relaunched UI and host, and the before/after
+hashes of the standard user's settings and cache fixtures. Cancel a separate
+attempt and verify that the previous version reopens as the standard user. A
+cross-account preparation test exercises only the installer helper.
+
 For a nondefault data directory, use `ResoDriveDataRoot="D:\path\to\data"` with
 the setup executable or `RDRIVE_DATA_ROOT="D:\path\to\data"` with msiexec. A
 process-local environment variable alone is not propagated through the Windows

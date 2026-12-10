@@ -52,6 +52,28 @@ public sealed class InstalledApplicationLocatorTests
             new Catalog([product]), static (_, _) => true));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InstallerPreparationCanInspectARegistrationWithAMissingOrOutdatedExecutable(bool hasExecutable)
+    {
+        var directory = Directory.CreateTempSubdirectory("resodrive-locator-");
+        var executable = Path.Combine(directory.FullName, "resodrive.exe");
+        try
+        {
+            if (hasExecutable)
+                File.Copy(typeof(InstalledApplicationLocator).Assembly.Location, executable);
+            var catalog = new Catalog([Registration with { InstallDirectory = directory.FullName, Version = "0.0.1" }]);
+
+            Assert.Equal([directory.FullName], InstalledApplicationLocator.GetInstallationDirectoriesForPreparation(catalog));
+        }
+        finally
+        {
+            File.Delete(executable);
+            directory.Delete();
+        }
+    }
+
     [Fact]
     public void AmbiguousProductsFailClosedInsteadOfPickingTheNewest()
     {

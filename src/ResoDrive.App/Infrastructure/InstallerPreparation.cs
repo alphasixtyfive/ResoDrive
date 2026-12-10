@@ -50,7 +50,7 @@ internal static class InstallerPreparation
         {
             UiDiagnosticLog.Current.Information("installer.prepare_started");
             var directories = InstallationDirectories.DistinctPaths(
-                (includeRegisteredInstallation ? InstalledApplicationLocator.GetInstallationDirectories() : [])
+                (includeRegisteredInstallation ? InstalledApplicationLocator.GetInstallationDirectoriesForPreparation() : [])
                     .Append(directory));
             foreach (var installed in directories)
                 await new InstallationPreparationService().PrepareAsync(installed).ConfigureAwait(false);
