@@ -31,9 +31,9 @@
       },
       "xunit.runner.visualstudio": {
         "type": "Direct",
-        "requested": "[4.0.1, )",
-        "resolved": "4.0.1",
-        "contentHash": "8CoAaZkniVekR1ycJyxn+hOz+6ZQCDPcoIsIs6ujd4WyFcBMlxGNU15Qb8Uxd4iO4UmOuETb0M6vzBbwX/mfLA=="
+        "requested": "[4.0.2, )",
+        "resolved": "4.0.2",
+        "contentHash": "zRaPcOvd5MTEJlYqRVf4J3zgr2yNL/QDUV13hNJAumjHOwEXvAnSBqSoWTkILdFXbWyQ+VJki7eTWoLJwv5AhQ=="
       },
       "Microsoft.CodeCoverage": {
         "type": "Transitive",
@@ -386,9 +386,9 @@
       "resodrive": {
         "type": "Project",
         "dependencies": {
-          "ResoDrive.Core": "[0.3.64, )",
-          "ResoDrive.Host": "[0.3.64, )",
-          "ResoDrive.Windows": "[0.3.64, )"
+          "ResoDrive.Core": "[0.3.65, )",
+          "ResoDrive.Host": "[0.3.65, )",
+          "ResoDrive.Windows": "[0.3.65, )"
         }
       },
       "resodrive.core": {
@@ -398,14 +398,14 @@
         "type": "Project",
         "dependencies": {
           "Microsoft.Extensions.Hosting": "[11.0.1, )",
-          "ResoDrive.Core": "[0.3.64, )",
-          "ResoDrive.Windows": "[0.3.64, )"
+          "ResoDrive.Core": "[0.3.65, )",
+          "ResoDrive.Windows": "[0.3.65, )"
         }
       },
       "resodrive.windows": {
         "type": "Project",
         "dependencies": {
-          "ResoDrive.Core": "[0.3.64, )",
+          "ResoDrive.Core": "[0.3.65, )",
           "System.Management": "[11.0.0, )"
         }
       },
